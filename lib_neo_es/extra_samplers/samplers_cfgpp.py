@@ -1,5 +1,5 @@
 import torch
-from k_diffusion.sampling import default_noise_sampler, get_ancestral_step
+from k_diffusion.sampling import default_noise_sampler, offset_first_sigma_for_snr
 from tqdm.auto import trange
 
 from lib_neo_es.utils import (
@@ -18,7 +18,7 @@ CHURN_PARAMS = ("s_churn", "s_tmin", "s_tmax", "s_noise")
 def sample_euler_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable=None, s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0):
     """Implements Algorithm 2 (Euler steps) from Karras et al. (2022)."""
     extra_args = {} if extra_args is None else extra_args
-    extra_args, cfgpp = enable_cfgpp(extra_args)
+    extra_args, cfgpp = enable_cfgpp(model, extra_args)
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
@@ -30,13 +30,12 @@ def sample_euler_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable
             eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
             x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
         denoised = model(x, sigma_hat * s_in, **extra_args)
-        d = cfgpp.noise(x, sigma_hat)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
 
         # Euler method
-        x = denoised + d * sigmas[i + 1]
+        x = cfgpp.step(x, sigma_hat, sigmas[i + 1], denoised)
     return x
 
 
@@ -45,7 +44,7 @@ def sample_euler_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable
 def sample_euler_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable=None, s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0):
     """CFG++ version of Euler Dy by KoishiStar."""
     extra_args = {} if extra_args is None else extra_args
-    extra_args, cfgpp = enable_cfgpp(extra_args)
+    extra_args, cfgpp = enable_cfgpp(model, extra_args)
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
@@ -57,13 +56,12 @@ def sample_euler_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None, disa
             eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
             x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
         denoised = model(x, sigma_hat * s_in, **extra_args)
-        d = cfgpp.noise(x, sigma_hat)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
 
         # Euler method
-        x = denoised + d * sigmas[i + 1]
+        x = cfgpp.step(x, sigma_hat, sigmas[i + 1], denoised)
 
         if sigmas[i + 1] > 0:
             if i // 2 == 1:
@@ -77,7 +75,7 @@ def sample_euler_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None, disa
 def sample_euler_smea_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable=None, s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0):
     """CFG++ version of Euler SMEA Dy by KoishiStar."""
     extra_args = {} if extra_args is None else extra_args
-    extra_args, cfgpp = enable_cfgpp(extra_args)
+    extra_args, cfgpp = enable_cfgpp(model, extra_args)
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
@@ -89,13 +87,12 @@ def sample_euler_smea_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None,
             eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
             x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
         denoised = model(x, sigma_hat * s_in, **extra_args)
-        d = cfgpp.noise(x, sigma_hat)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
 
         # Euler method
-        x = denoised + d * sigmas[i + 1]
+        x = cfgpp.step(x, sigma_hat, sigmas[i + 1], denoised)
 
         if sigmas[i + 1] > 0:
             if i + 1 // 2 == 1:  # ??  this is i == 1; why not if i // 2 == 1 same as Euler Dy
@@ -111,20 +108,23 @@ def sample_euler_ancestral_cfgpp(model, x, sigmas, extra_args=None, callback=Non
     """Ancestral sampling with Euler method steps."""
     extra_args = {} if extra_args is None else extra_args
     noise_sampler = default_noise_sampler(x) if noise_sampler is None else noise_sampler
-    extra_args, cfgpp = enable_cfgpp(extra_args)
+    extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    # the ancestral step divides by alpha, which is 0 at sigma == 1 on a flow model
+    if cfgpp.predictor is not None:
+        sigmas = offset_first_sigma_for_snr(sigmas, cfgpp.predictor)
     s_in = x.new_ones([x.shape[0]])
 
     for i in trange(len(sigmas) - 1, disable=disable):
         denoised = model(x, sigmas[i] * s_in, **extra_args)
         d = cfgpp.noise(x, sigmas[i])
 
-        sigma_down, sigma_up = get_ancestral_step(sigmas[i], sigmas[i + 1], eta=eta)
+        sigma_down, sigma_up, alpha_next = cfgpp.ancestral_step(sigmas[i], sigmas[i + 1], eta)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigmas[i], "denoised": denoised})
 
         # Euler method
-        x = denoised + d * sigma_down
+        x = alpha_next * denoised + sigma_down * d
         if sigmas[i + 1] > 0:
-            x = x + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigma_up
+            x = x + alpha_next * noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigma_up
     return x

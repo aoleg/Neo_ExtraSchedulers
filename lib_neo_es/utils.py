@@ -1,44 +1,109 @@
 import torch
 
 from backend.patcher.base import set_model_options_post_cfg_function
-from k_diffusion.sampling import to_d
+from k_diffusion.sampling import sigma_to_half_log_snr, to_d
 
 
 class CFGPPCapture:
     """
-    Captures the unconditional prediction of the most recent model call.
+    Captures the unconditional prediction of the most recent model call, and applies the
+    CFG++ Euler update.
 
-    Old Forge exposed this as ``model.last_noise_uncond``; Forge Neo does not have
+    Old Forge exposed the uncond as ``model.last_noise_uncond``; Forge Neo does not have
     that attribute, so the value is picked up through a ``sampler_post_cfg_function``
     instead - the same mechanism the built-in ``*_cfg_pp`` samplers use.
+
+    ``alpha`` is the signal coefficient. For epsilon / v-prediction models it is exactly 1
+    and the update reduces to the classic ``denoised + d * sigma_next``. For flow-matching
+    predictors (``prediction_type == "const"``: Flux, SD3, Qwen-Image, Krea 2) it is
+    ``1 - sigma`` and has to be carried explicitly, exactly as Neo's built-in
+    ``sample_euler_ancestral_cfg_pp`` does. Without it a CFG++ sampler still runs on those
+    models but the step is simply wrong.
     """
 
-    def __init__(self):
+    def __init__(self, predictor=None):
         self.uncond_denoised = None
+        self.predictor = predictor if getattr(predictor, "prediction_type", None) == "const" else None
 
     def __call__(self, args):
         self.uncond_denoised = args["uncond_denoised"]
         return args["denoised"]
 
+    def alpha(self, sigma):
+        if self.predictor is None:
+            return 1.0
+        # sigma == 0 is fully denoised, alpha == 1. Computing it would be 0 * exp(inf) = nan,
+        # which is why the built-in short-circuits the final step instead.
+        if float(sigma) <= 0.0:
+            return 1.0
+        return sigma * sigma_to_half_log_snr(sigma, self.predictor).exp()
+
     def noise(self, x, sigma):
         """The old ``last_noise_uncond``: the uncond prediction expressed as a derivative."""
-        return to_d(x, sigma, self.uncond_denoised)
+        return to_d(x, sigma, self.alpha(sigma) * self.uncond_denoised)
+
+    def step(self, x, sigma, sigma_next, denoised):
+        """One CFG++ Euler step from ``sigma`` down to ``sigma_next``."""
+        d = self.noise(x, sigma)
+        return self.alpha(sigma_next) * denoised + sigma_next * d
+
+    def ancestral_step(self, sigma, sigma_next, eta):
+        """``get_ancestral_step`` in alpha-normalised space, as the built-in does it."""
+        from k_diffusion.sampling import get_ancestral_step
+
+        alpha_s, alpha_t = self.alpha(sigma), self.alpha(sigma_next)
+        sigma_down, sigma_up = get_ancestral_step(sigma / alpha_s, sigma_next / alpha_t, eta=eta)
+        return alpha_t * sigma_down, sigma_up, alpha_t
 
 
-def enable_cfgpp(extra_args):
+def enable_cfgpp(model, extra_args):
     """Install the capture hook into ``extra_args`` (in place, as the stock samplers do)."""
-    capture = CFGPPCapture()
+    predictor = getattr(getattr(model, "inner_model", None), "predictor", None)
+    capture = CFGPPCapture(predictor)
     model_options = extra_args.get("model_options", {}).copy()
     extra_args["model_options"] = set_model_options_post_cfg_function(model_options, capture, disable_cfg1_optimization=True)
     return extra_args, capture
+
+
+def first_element(x):
+    """
+    First scalar of a latent, whatever its rank.
+
+    Forge Neo hands 5D latents (B, C, T, H, W) to the sampler for Krea / Qwen-Image
+    style models (T == 1 for a still image), so the old `x[0, 0, 0, 0]` indexing
+    returns a whole row there instead of a scalar and `.item()` raises.
+    """
+    return x.reshape(-1)[0].item()
 
 
 def churn_generator(x, s_churn):
     """Deterministic CPU generator for sigma churn, seeded off the initial latent."""
     if s_churn <= 0.0:
         return None
-    seed = (int(x[0, 0, 0, 0].item()) * 1234567890) % 65536
+    seed = (int(first_element(x)) * 1234567890) % 65536
     return torch.Generator(device="cpu").manual_seed(seed)
+
+
+def spatial_resize(t, size=None, scale_factor=None, mode="nearest-exact"):
+    """
+    Resize the trailing two (spatial) dims and leave every leading dim alone.
+
+    `F.interpolate` picks its spatial rank from the input rank, so it cannot be handed
+    a 5D latent with a 2-tuple size, and a mask may be 4D or 5D depending on the model.
+    Folding everything but H/W into the batch axis sidesteps both; nearest sampling is
+    per-pixel, so the regrouping does not change any value.
+
+    Pass `scale_factor` rather than a precomputed size when scaling up: for `nearest-exact`
+    the two are different mappings whenever size != floor(input * factor) exactly.
+    """
+    h, w = t.shape[-2:]
+    if size is not None:
+        size = (int(size[0]), int(size[1]))
+        if (h, w) == size:
+            return t
+    lead = t.shape[:-2]
+    out = torch.nn.functional.interpolate(input=t.reshape(-1, 1, h, w), size=size, scale_factor=scale_factor, mode=mode)
+    return out.reshape(*lead, *out.shape[-2:])
 
 
 class _Rescaler:
@@ -50,12 +115,16 @@ class _Rescaler:
         self.init_latent, self.mask, self.nmask = model.init_latent, model.mask, model.nmask
 
     def __enter__(self):
+        # Neo builds mask/nmask already batched - (1, C, H, W) or (1, C, 1, H, W), see
+        # processing.py:1871-1878 - so the classic `.unsqueeze(0)` / `.squeeze(0)` pair
+        # from A1111 would add a rank interpolate cannot handle.
+        size = self.x.shape[-2:]
         if self.init_latent is not None:
-            self.model.init_latent = torch.nn.functional.interpolate(input=self.init_latent, size=self.x.shape[2:4], mode=self.mode)
+            self.model.init_latent = spatial_resize(self.init_latent, size=size, mode=self.mode)
         if self.mask is not None:
-            self.model.mask = torch.nn.functional.interpolate(input=self.mask.unsqueeze(0), size=self.x.shape[2:4], mode=self.mode).squeeze(0)
+            self.model.mask = spatial_resize(self.mask, size=size, mode=self.mode)
         if self.nmask is not None:
-            self.model.nmask = torch.nn.functional.interpolate(input=self.nmask.unsqueeze(0), size=self.x.shape[2:4], mode=self.mode).squeeze(0)
+            self.model.nmask = spatial_resize(self.nmask, size=size, mode=self.mode)
 
         return self
 
@@ -67,38 +136,42 @@ class _Rescaler:
 @torch.no_grad()
 def dy_sampling_step_cfgpp(x, model, sigma_hat, cfgpp, **extra_args):
     original_shape = x.shape
-    batch_size, channels, m, n = original_shape[0], original_shape[1], original_shape[2] // 2, original_shape[3] // 2
-    extra_row = x.shape[2] % 2 == 1
-    extra_col = x.shape[3] % 2 == 1
+    h_dim, w_dim = x.ndim - 2, x.ndim - 1
+    extra_row = x.shape[h_dim] % 2 == 1
+    extra_col = x.shape[w_dim] % 2 == 1
 
     if extra_row:
-        extra_row_content = x[:, :, -1:, :]
-        x = x[:, :, :-1, :]
+        extra_row_content = x[..., -1:, :]
+        x = x[..., :-1, :]
     if extra_col:
-        extra_col_content = x[:, :, :, -1:]
-        x = x[:, :, :, :-1]
+        extra_col_content = x[..., -1:]
+        x = x[..., :-1]
 
-    a_list = x.unfold(2, 2, 2).unfold(3, 2, 2).contiguous().view(batch_size, channels, m * n, 2, 2)
-    c = a_list[:, :, :, 1, 1].view(batch_size, channels, m, n)
+    m, n = x.shape[h_dim] // 2, x.shape[w_dim] // 2
+
+    # (*lead, m, n, 2, 2); `lead` is (B, C) on a 4D latent and (B, C, T) on a 5D one
+    a_list = x.unfold(h_dim, 2, 2).unfold(w_dim, 2, 2).contiguous()
+    lead = a_list.shape[:-4]
+    c = a_list[..., 1, 1]
 
     with _Rescaler(model, c, "nearest-exact", **extra_args) as rescaler:
         denoised = model(c, sigma_hat * c.new_ones([c.shape[0]]), **rescaler.extra_args)
-    d = cfgpp.noise(c, sigma_hat)
-    c = denoised + d * sigma_hat
+    c = cfgpp.step(c, sigma_hat, sigma_hat, denoised)
 
-    d_list = c.view(batch_size, channels, m * n, 1, 1)
-    a_list[:, :, :, 1, 1] = d_list[:, :, :, 0, 0]
-    x = a_list.view(batch_size, channels, m, n, 2, 2).permute(0, 1, 2, 4, 3, 5).reshape(batch_size, channels, 2 * m, 2 * n)
+    a_list[..., 1, 1] = c
+    ndim = len(lead)
+    # (*lead, m, n, 2, 2) -> (*lead, m, 2, n, 2) -> (*lead, 2m, 2n)
+    x = a_list.permute(*range(ndim), ndim, ndim + 2, ndim + 1, ndim + 3).reshape(*lead, 2 * m, 2 * n)
 
     if extra_row or extra_col:
         x_expanded = torch.zeros(original_shape, dtype=x.dtype, device=x.device)
-        x_expanded[:, :, : 2 * m, : 2 * n] = x
+        x_expanded[..., : 2 * m, : 2 * n] = x
         if extra_row:
-            x_expanded[:, :, -1:, : 2 * n + 1] = extra_row_content
+            x_expanded[..., -1:, : 2 * n + 1] = extra_row_content
         if extra_col:
-            x_expanded[:, :, : 2 * m, -1:] = extra_col_content
+            x_expanded[..., : 2 * m, -1:] = extra_col_content
         if extra_row and extra_col:
-            x_expanded[:, :, -1:, -1:] = extra_col_content[:, :, -1:, :]
+            x_expanded[..., -1:, -1:] = extra_col_content[..., -1:, :]
         x = x_expanded
 
     return x
@@ -106,13 +179,12 @@ def dy_sampling_step_cfgpp(x, model, sigma_hat, cfgpp, **extra_args):
 
 @torch.no_grad()
 def smea_sampling_step_cfgpp(x, model, sigma_hat, cfgpp, **extra_args):
-    m, n = x.shape[2], x.shape[3]
-    x = torch.nn.functional.interpolate(input=x, scale_factor=(1.25, 1.25), mode="nearest-exact")
+    m, n = x.shape[-2], x.shape[-1]
+    x = spatial_resize(x, scale_factor=(1.25, 1.25), mode="nearest-exact")
     with _Rescaler(model, x, "nearest-exact", **extra_args) as rescaler:
         denoised = model(x, sigma_hat * x.new_ones([x.shape[0]]), **rescaler.extra_args)
-    d = cfgpp.noise(x, sigma_hat)
-    x = denoised + d * sigma_hat
-    x = torch.nn.functional.interpolate(input=x, size=(m, n), mode="nearest-exact")
+    x = cfgpp.step(x, sigma_hat, sigma_hat, denoised)
+    x = spatial_resize(x, size=(m, n), mode="nearest-exact")
     return x
 
 

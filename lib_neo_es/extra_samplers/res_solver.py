@@ -7,7 +7,7 @@ from k_diffusion.sampling import default_noise_sampler
 from torch import FloatTensor
 from tqdm import tqdm
 
-from lib_neo_es.utils import sampler_metadata
+from lib_neo_es.utils import first_element, sampler_metadata
 
 
 class DenoiserModel(Protocol):
@@ -267,7 +267,7 @@ def sample_refined_exp_s(
 
     sigma_max = sigmas.max()
 
-    seed = (int(x[0, 0, 0, 0].item()) * 1234567890) % 65536
+    seed = (int(first_element(x)) * 1234567890) % 65536
     generator = torch.Generator(device="cpu").manual_seed(seed)
 
     i = 0

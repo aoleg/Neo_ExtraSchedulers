@@ -34,8 +34,10 @@ prints a note at startup instead of registering duplicates.
 
 >[!NOTE]
 >The CFG++ samplers want a low CFG scale, roughly 1.0 ~ 2.0.
->They are written for epsilon-prediction models (SD1.5 / SDXL); results on flow-matching models
->(Flux, SD3, Chroma...) are not meaningful.
+
+The CFG++ samplers carry the signal coefficient explicitly, so they work on flow-matching
+models (Flux, SD3, Qwen-Image, Krea 2) as well as on epsilon-prediction ones. The Dy / SMEA Dy
+sub-steps also handle the 5D `(B, C, T, H, W)` latents those models use.
 
 ### Why do? ###
 Different results, sometimes better. I tend to use cosine-exponential blend most of the time.
