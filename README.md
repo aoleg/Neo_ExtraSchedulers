@@ -1,5 +1,5 @@
 ## Extra Schedulers extension for Stable Diffusion webUI ##
-### built for new Forge, partial support for Automatic1111, and probably reForge ###
+### built for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo) ###
 #### (webUI must have split sampler/scheduler selection) ####
 
 >[!IMPORTANT]
@@ -20,14 +20,23 @@ Adds six new schedulers to the dropdown list:
   * *x*: step / (total steps - 1)
   * *phi*: (1 + sqrt(5)) / 2
 
-Adds six new samplers:
-* Euler a CFG++ [Forge only]
-* Euler CFG++ [Forge only]
-* Euler Dy CFG++ (based on Euler Dy by Koishi-Star) [Forge only]
-* Euler SMEA Dy CFG++ (...) [Forge only]
+The expression is entered in the **Extra Schedulers** accordion, below the usual generation settings.
+
+Adds four new samplers:
+* Euler Dy CFG++ (based on Euler Dy by Koishi-Star)
+* Euler SMEA Dy CFG++ (...)
 * Refined Exponential Solver (credit: Katherine Crowson, Birch-san, Clybius)
 * DPM++ 4M SDE (credit: Clybius)
-  
+
+**Euler a CFG++** and **Euler CFG++** used to be part of this extension too. Forge Neo now ships both
+itself, and its versions also work with flow-matching models, so the extension defers to them - it
+prints a note at startup instead of registering duplicates.
+
+>[!NOTE]
+>The CFG++ samplers want a low CFG scale, roughly 1.0 ~ 2.0.
+>They are written for epsilon-prediction models (SD1.5 / SDXL); results on flow-matching models
+>(Flux, SD3, Chroma...) are not meaningful.
+
 ### Why do? ###
 Different results, sometimes better. I tend to use cosine-exponential blend most of the time.
 
