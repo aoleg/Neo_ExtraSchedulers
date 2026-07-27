@@ -3,6 +3,8 @@ from k_diffusion.sampling import default_noise_sampler, offset_first_sigma_for_s
 from tqdm.auto import trange
 
 from lib_neo_es.utils import (
+    EpsCoords,
+    apply_churn,
     churn_generator,
     dy_sampling_step_cfgpp,
     enable_cfgpp,
@@ -19,16 +21,15 @@ def sample_euler_cfgpp(model, x, sigmas, extra_args=None, callback=None, disable
     """Implements Algorithm 2 (Euler steps) from Karras et al. (2022)."""
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = min(s_churn / (len(sigmas) - 1), 2**0.5 - 1) if s_tmin <= sigmas[i] <= s_tmax else 0.0
-        sigma_hat = sigmas[i] * (gamma + 1)
-        if gamma > 0:
-            eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-            x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords)
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
@@ -45,16 +46,15 @@ def sample_euler_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None, disa
     """CFG++ version of Euler Dy by KoishiStar."""
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = min(s_churn / (len(sigmas) - 1), 2**0.5 - 1) if s_tmin <= sigmas[i] <= s_tmax else 0.0
-        sigma_hat = sigmas[i] * (gamma + 1)
-        if gamma > 0:
-            eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-            x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords)
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
@@ -76,16 +76,15 @@ def sample_euler_smea_dy_cfgpp(model, x, sigmas, extra_args=None, callback=None,
     """CFG++ version of Euler SMEA Dy by KoishiStar."""
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = min(s_churn / (len(sigmas) - 1), 2**0.5 - 1) if s_tmin <= sigmas[i] <= s_tmax else 0.0
-        sigma_hat = sigmas[i] * (gamma + 1)
-        if gamma > 0:
-            eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-            x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords)
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
@@ -161,16 +160,15 @@ def sample_euler_dy_cfgpp_reforge(
 
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn, always=True)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _reforge_gamma(sigmas, i, s_churn, s_tmin, s_tmax, s_dy_pow)
-        sigma_hat = sigmas[i] * (gamma + 1)
-        if gamma > 0:
-            eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-            x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords)
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
@@ -204,16 +202,15 @@ def sample_euler_smea_dy_cfgpp_reforge(
 
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, s_churn, always=True)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _reforge_gamma(sigmas, i, s_churn, s_tmin, s_tmax, s_dy_pow)
-        sigma_hat = sigmas[i] * (gamma + 1)
-        if gamma > 0:
-            eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-            x = x + eps * (sigma_hat**2 - sigmas[i] ** 2) ** 0.5
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords)
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:

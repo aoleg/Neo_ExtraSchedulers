@@ -94,19 +94,45 @@ def snr_offset_sigmas(sigmas, predictor):
     return offset_first_sigma_for_snr(sigmas, predictor)
 
 
-def churn_ceiling(predictor, percent_offset=1e-4):
+def apply_churn(x, sigma, gamma, s_noise, generator, coords, *, add=True):
     """
-    Largest sigma a predictor can represent, or ``None`` when it is unbounded.
+    Re-noise ``x`` from ``sigma`` up to ``sigma * (gamma + 1)``; returns ``(x, sigma_hat)``.
 
-    Epsilon / v-prediction sigmas are unbounded, so churn can inflate them freely. A
-    flow-matching (``const``) predictor's sigma *is* the interpolation coordinate and
-    lives in ``[0, 1]``: ``alpha == 1 - sigma`` goes negative past 1 and
-    ``sigma.logit()`` is ``nan``. Churning by ``sqrt(2)`` from a schedule that starts at
-    1.0 lands there on the very first step, so anything that churns has to clamp.
+    The classic formula — ``sigma_hat = sigma * (gamma + 1)`` and
+    ``x ± eps * sqrt(sigma_hat**2 - sigma**2)`` — is the **epsilon-model** one. It assumes
+    ``x = x0 + sigma * n``, where raising the noise level is a pure addition and the signal
+    term is left alone.
+
+    A flow-matching latent is ``x = (1 - sigma) * x0 + sigma * n``, and the formula is wrong
+    there twice over. Sigma is the interpolation coordinate, confined to ``[0, 1)``, so
+    multiplying it by 1.414 leaves the domain outright for every ``sigma > 0.707`` — most of
+    a flow schedule. And even below that, raising sigma has to rescale the signal term too;
+    adding noise alone produces a latent whose noise level says ``sigma_hat`` while its
+    signal coefficient still says ``sigma``. That is not a point on any schedule the model
+    was trained on, so it gets a garbage prediction, and the error compounds every step.
+
+    Clamping ``sigma_hat`` into range does not rescue it — it pins the early schedule at
+    "pure noise" and makes things worse. The fix is to churn in epsilon-equivalent
+    coordinates and come back: inflate ``sigma / alpha``, add the noise there, map back
+    through ``sigma_from_eps``. ``sigma_eps`` is unbounded above, so ``sigma_hat`` lands
+    inside ``[0, 1)`` by construction with nothing to clamp, and on epsilon models every
+    conversion is a no-op and this is bit-identical to the classic formula.
+
+    ``add`` is the sign on the noise: the Koishi-Star originals and stock ``sample_euler``
+    add it, reForge's DY family subtracts. Statistically identical, but the generator is
+    deterministic, so it picks a different image.
     """
-    if getattr(predictor, "prediction_type", None) != "const":
-        return None
-    return float(predictor.percent_to_sigma(percent_offset))
+    if gamma <= 0:
+        return x, sigma
+
+    sigma_eps = coords.sigma_to_eps(sigma)
+    sigma_eps_hat = sigma_eps * (gamma + 1)
+    sigma_hat = coords.sigma_from_eps(sigma_eps_hat)
+
+    noise = torch.randn(x.shape, generator=generator).to(x) * s_noise
+    delta = noise * (sigma_eps_hat**2 - sigma_eps**2).clamp_min(0) ** 0.5
+    x_eps = coords.to_eps(x, sigma) + (delta if add else -delta)
+    return coords.from_eps(x_eps, sigma_hat), sigma_hat
 
 
 class EpsCoords:
@@ -149,6 +175,9 @@ class EpsCoords:
 
     def alpha(self, sigma):
         return signal_coefficient(self.predictor, sigma)
+
+    def sigma_to_eps(self, sigma):
+        return sigma if self.is_identity else sigma / self.alpha(sigma)
 
     def to_eps(self, x, sigma):
         return x if self.is_identity else x / self.alpha(sigma)

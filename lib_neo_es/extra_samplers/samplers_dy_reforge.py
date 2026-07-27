@@ -24,10 +24,10 @@ keep.
 
 That churn is the entire character of the family; the solver underneath each one is
 stock. So these ports are the stock Forge Neo solver bodies with reForge's churn
-preamble grafted on, which also means they inherit Neo's alpha handling and work on
-flow-matching models where reForge's originals do not (see `_dy_churn`).
+preamble grafted on - `apply_churn`, which is where the flow-matching correction lives.
 
-Deliberate deviations from reForge, all of them documented at their use site:
+Deliberate deviations from reForge, all of them documented at their use site or in
+`apply_churn`:
 
 - `s_extra_steps` is dropped. All seven read it from options; only `euler_dy` and
   `euler_smea_dy` (already ported, in `samplers_cfgpp.py`) ever use it. In these it is
@@ -35,8 +35,9 @@ Deliberate deviations from reForge, all of them documented at their use site:
 - The churn noise comes from `churn_generator`, as in the existing reForge ports, not
   from a bare `torch.randn_like`.
 - The SDE variants use `default_noise_sampler` rather than a `BrownianTreeNoiseSampler`.
-  See the comment block below the imports.
-- `sigma_hat` is clamped on flow-matching models, which have a finite sigma domain.
+  See `_NOISE_SAMPLER_NOTE` below.
+- Churn runs in epsilon-equivalent coordinates so it is correct on flow-matching models;
+  bit-identical to reForge on epsilon models. See `apply_churn`.
 """
 
 import torch
@@ -44,13 +45,13 @@ from k_diffusion.sampling import default_noise_sampler
 from tqdm.auto import trange
 
 from lib_neo_es.utils import (
-    churn_ceiling,
+    EpsCoords,
+    apply_churn,
     churn_generator,
     enable_cfgpp,
     get_predictor,
     half_log_snr_fn,
     sampler_metadata,
-    snr_offset_sigmas,
 )
 
 #   reForge builds its own `BrownianTreeNoiseSampler` inside each SDE sampler, seeded from
@@ -63,7 +64,7 @@ from lib_neo_es.utils import (
 #   reproduce from a seed.
 #
 #   Setting `brownian_noise: True` here would fix the seeding but not the range - Neo builds
-#   the tree over `[sigmas.min(), sigmas.max()]`, and churn queries it at `sigma * 1.414`,
+#   the tree over `[sigmas.min(), sigmas.max()]`, and churn queries it above `sigmas.max()`,
 #   outside its interval. So these use `default_noise_sampler` instead, imported from
 #   `k_diffusion.sampling` so it picks up Forge's `TorchHijack` (`knowledge_samplers.md` §6)
 #   and is both seed-reproducible and batch-size invariant.
@@ -94,68 +95,53 @@ def _dy_gamma(i, n_sigmas, s_dy_pow, gamma=_DY_GAMMA):
     return gamma
 
 
-def _dy_churn(x, sigma, gamma, s_noise, generator, ceiling):
-    """
-    Re-noise `x` from `sigma` up to `sigma * (gamma + 1)`; returns `(x, sigma_hat)`.
-
-    `ceiling` clamps `sigma_hat` into the predictor's sigma domain and is `None` on
-    epsilon / v-prediction models, where there is nothing to clamp to and this is exactly
-    reForge's arithmetic. On flow-matching models it is load-bearing rather than
-    defensive: their schedules start at sigma 1.0, `alpha = 1 - sigma`, and an unclamped
-    `sigma_hat` of 1.414 makes alpha negative and `sigma.logit()` nan on the first step.
-    reForge never ran these on such a model.
-
-    The sign is reForge's: it subtracts the noise where stock `sample_euler` and the
-    Koishi-Star originals add it. Distributionally identical, but `churn_generator` is
-    deterministic, so it does change the image.
-    """
-    sigma_hat = sigma * (gamma + 1)
-    if ceiling is not None:
-        sigma_hat = sigma_hat.clamp(max=ceiling)
-    if gamma > 0:
-        eps = torch.randn(x.shape, generator=generator).to(x) * s_noise
-        x = x - eps * (sigma_hat**2 - sigma**2).clamp_min(0) ** 0.5
-    return x, sigma_hat
-
-
 @sampler_metadata("DPM++ 2M DY (reForge)", aliases=["k_dpmpp_2m_dy_reforge"], options={"scheduler": "karras"}, extra_params=("s_noise",))
 @torch.no_grad()
 def sample_dpmpp_2m_dy_reforge(model, x, sigmas, extra_args=None, callback=None, disable=None, s_noise=1.0, s_dy_pow=-1.0):
     """DPM-Solver++(2M) with reForge's always-on churn. The one member of the family with
-    no CFG++ in it, so it does not want a low CFG scale."""
+    no CFG++ in it, so it does not want a low CFG scale.
+
+    The solver body is epsilon-form, as Neo's own `sample_dpmpp_2m` is, so it runs through
+    `EpsCoords` — a no-op on epsilon models and the flow-matching correction otherwise.
+    """
 
     extra_args = {} if extra_args is None else extra_args
+    coords = EpsCoords(get_predictor(model), sigmas)
+    sigmas, se = coords.sigmas, coords.sigmas_eps
     s_in = x.new_ones([x.shape[0]])
     sigma_fn = lambda t: t.neg().exp()  # noqa: E731
     t_fn = lambda sigma: sigma.log().neg()  # noqa: E731
 
     generator = churn_generator(x, 0.0, always=True)
-    ceiling = churn_ceiling(get_predictor(model))
 
     old_denoised = None
     h_last = None
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _dy_gamma(i, len(sigmas), s_dy_pow)
-        x, sigma_hat = _dy_churn(x, sigmas[i], gamma, s_noise, generator, ceiling)
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords, add=False)
 
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
 
+        xe = coords.to_eps(x, sigma_hat)
+
         # h_last is tracked rather than recomputed from sigmas[i - 1]: the previous step
         # ran at its own sigma_hat, not at its sigma.
-        t, t_next = t_fn(sigma_hat), t_fn(sigmas[i + 1])
+        t, t_next = t_fn(coords.sigma_to_eps(sigma_hat)), t_fn(se[i + 1])
         h = t_next - t
-        if old_denoised is None or sigmas[i + 1] == 0:
-            x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised
+        if old_denoised is None or se[i + 1] == 0:
+            xe = (sigma_fn(t_next) / sigma_fn(t)) * xe - (-h).expm1() * denoised
         else:
             r = h_last / h
             denoised_d = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * old_denoised
-            x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised_d
+            xe = (sigma_fn(t_next) / sigma_fn(t)) * xe - (-h).expm1() * denoised_d
         old_denoised = denoised
         h_last = h
+
+        x = coords.from_eps(xe, sigmas[i + 1])
 
     return x
 
@@ -167,41 +153,46 @@ def sample_dpmpp_2m_dy_cfg_pp_reforge(model, x, sigmas, extra_args=None, callbac
 
     The solver is Neo's built-in `DPM++ 2M CFG++` verbatim. Unlike the Euler CFG++
     samplers this one is not written in terms of `to_d`, so there is no `cfgpp.step` to
-    route it through and no alpha to carry - it uses the captured uncond directly, in the
-    same epsilon form Neo's own built-in uses.
+    route it through and no alpha to carry term by term; it runs in epsilon coordinates
+    instead, exactly as the `samplers_cfgpp_reforge.py` pair does.
     """
 
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas, se = coords.sigmas, coords.sigmas_eps
     s_in = x.new_ones([x.shape[0]])
     t_fn = lambda sigma: sigma.log().neg()  # noqa: E731
 
     generator = churn_generator(x, 0.0, always=True)
-    ceiling = churn_ceiling(cfgpp.predictor)
 
     old_uncond_denoised = None
     h_last = None
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _dy_gamma(i, len(sigmas), s_dy_pow)
-        x, sigma_hat = _dy_churn(x, sigmas[i], gamma, s_noise, generator, ceiling)
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords, add=False)
 
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
         if callback is not None:
             callback({"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat, "denoised": denoised})
 
-        t, t_next = t_fn(sigma_hat), t_fn(sigmas[i + 1])
+        xe = coords.to_eps(x, sigma_hat)
+
+        t, t_next = t_fn(coords.sigma_to_eps(sigma_hat)), t_fn(se[i + 1])
         h = t_next - t
-        if old_uncond_denoised is None or sigmas[i + 1] == 0:
+        if old_uncond_denoised is None or se[i + 1] == 0:
             denoised_mix = -torch.exp(-h) * cfgpp.uncond_denoised
         else:
             r = h_last / h
             denoised_mix = -torch.exp(-h) * cfgpp.uncond_denoised - torch.expm1(-h) * (1 / (2 * r)) * (denoised - old_uncond_denoised)
-        x = denoised + denoised_mix + torch.exp(-h) * x
+        xe = denoised + denoised_mix + torch.exp(-h) * xe
 
         old_uncond_denoised = cfgpp.uncond_denoised
         h_last = h
+
+        x = coords.from_eps(xe, sigmas[i + 1])
 
     return x
 
@@ -214,21 +205,24 @@ def sample_euler_ancestral_dy_cfg_pp_reforge(model, x, sigmas, extra_args=None, 
     Three sources of stochasticity stacked: the churn, the ancestral noise, and whatever
     the schedule already carries. The ancestral step is taken from `sigma_hat`, not from
     `sigmas[i]`, so the churn widens every step as well as re-noising it.
+
+    `cfgpp.step` / `cfgpp.ancestral_step` carry the signal coefficient directly here, so
+    unlike the two above this body needs no coordinate change - only the churn does.
     """
 
     extra_args = {} if extra_args is None else extra_args
     extra_args, cfgpp = enable_cfgpp(model, extra_args)
     noise_sampler = default_noise_sampler(x) if noise_sampler is None else noise_sampler
     # the ancestral step divides by alpha, which is 0 at sigma == 1 on a flow model
-    sigmas = snr_offset_sigmas(sigmas, cfgpp.predictor)
+    coords = EpsCoords(cfgpp.predictor, sigmas)
+    sigmas = coords.sigmas
     s_in = x.new_ones([x.shape[0]])
 
     generator = churn_generator(x, 0.0, always=True)
-    ceiling = churn_ceiling(cfgpp.predictor)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _dy_gamma(i, len(sigmas), s_dy_pow)
-        x, sigma_hat = _dy_churn(x, sigmas[i], gamma, s_noise, generator, ceiling)
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords, add=False)
 
         denoised = model(x, sigma_hat * s_in, **extra_args)
         d = cfgpp.noise(x, sigma_hat)
@@ -253,6 +247,9 @@ def sample_dpmpp_2m_sde_dy_reforge(model, x, sigmas, extra_args=None, callback=N
 
     Present in reForge's `sampling.py` but absent from its `samplers_data_alter` list, so
     it has never been selectable there. Included for completeness of the family.
+
+    Neo's own `sample_dpmpp_2m_sde` body carries `alpha_t` explicitly, so this one needs no
+    coordinate change either - only the churn does.
     """
 
     if len(sigmas) <= 1:
@@ -266,10 +263,10 @@ def sample_dpmpp_2m_sde_dy_reforge(model, x, sigmas, extra_args=None, callback=N
 
     predictor = get_predictor(model)
     lambda_fn = half_log_snr_fn(predictor)
-    sigmas = snr_offset_sigmas(sigmas, predictor)
+    coords = EpsCoords(predictor, sigmas)
+    sigmas = coords.sigmas
 
     generator = churn_generator(x, 0.0, always=True)
-    ceiling = churn_ceiling(predictor)
 
     gamma = _DY_GAMMA  # carried across steps, as reForge does here (see `_dy_gamma`)
     old_denoised = None
@@ -277,7 +274,7 @@ def sample_dpmpp_2m_sde_dy_reforge(model, x, sigmas, extra_args=None, callback=N
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _dy_gamma(i, len(sigmas), s_dy_pow, gamma)
-        x, sigma_hat = _dy_churn(x, sigmas[i], gamma, s_noise, generator, ceiling)
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords, add=False)
 
         denoised = model(x, sigma_hat * s_in, **extra_args)
 
@@ -338,10 +335,10 @@ def sample_dpmpp_3m_sde_dy_reforge(model, x, sigmas, extra_args=None, callback=N
 
     predictor = get_predictor(model)
     lambda_fn = half_log_snr_fn(predictor)
-    sigmas = snr_offset_sigmas(sigmas, predictor)
+    coords = EpsCoords(predictor, sigmas)
+    sigmas = coords.sigmas
 
     generator = churn_generator(x, 0.0, always=True)
-    ceiling = churn_ceiling(predictor)
 
     gamma = _DY_GAMMA  # carried across steps, as reForge does here (see `_dy_gamma`)
     denoised_1, denoised_2 = None, None
@@ -349,7 +346,7 @@ def sample_dpmpp_3m_sde_dy_reforge(model, x, sigmas, extra_args=None, callback=N
 
     for i in trange(len(sigmas) - 1, disable=disable):
         gamma = _dy_gamma(i, len(sigmas), s_dy_pow, gamma)
-        x, sigma_hat = _dy_churn(x, sigmas[i], gamma, s_noise, generator, ceiling)
+        x, sigma_hat = apply_churn(x, sigmas[i], gamma, s_noise, generator, coords, add=False)
 
         denoised = model(x, sigma_hat * s_in, **extra_args)
 

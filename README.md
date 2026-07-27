@@ -124,9 +124,14 @@ that happened not to work.
   broken two are not written in a form that allows that, so they run in epsilon coordinates
   instead - which is exactly equivalent on epsilon models, checked against a literal
   transcription of reForge's code and bit-identical to it there.
-- Churn is clamped to the predictor's sigma range. Flow-matching sigmas live in `[0, 1]`
-  and their schedules start at 1.0, so an unclamped `sigma * 1.414` would leave the domain
-  on the first step. reForge never ran these on such a model.
+- Churn runs in epsilon-equivalent coordinates. reForge's `sigma_hat = sigma * (gamma + 1)`
+  with `x -= eps * sqrt(sigma_hat^2 - sigma^2)` assumes an epsilon latent, `x0 + sigma * n`,
+  where raising the noise level is a pure addition. A flow-matching latent is
+  `(1 - sigma) * x0 + sigma * n`: sigma is confined to `[0, 1)`, so multiplying it by 1.414
+  leaves the domain for every `sigma > 0.707`, and raising it has to rescale the signal term
+  as well. Churning `sigma / alpha` instead and mapping back fixes both at once - nothing to
+  clamp, and the result is bit-identical to reForge on epsilon models. reForge never ran
+  these on a flow model.
 - The SDE DY variants use a plain seeded noise sampler rather than a Brownian tree. reForge
   builds its tree with `seed=None` - the seed key it looks for is not in the arguments any
   Forge-family webUI passes - so **reForge's SDE DY samplers do not reproduce from a seed**.
