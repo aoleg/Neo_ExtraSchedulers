@@ -1,7 +1,9 @@
+from functools import partial
+
 import torch
 
 from backend.patcher.base import set_model_options_post_cfg_function
-from k_diffusion.sampling import sigma_to_half_log_snr, to_d
+from k_diffusion.sampling import offset_first_sigma_for_snr, sigma_to_half_log_snr, to_d
 
 
 class CFGPPCapture:
@@ -56,9 +58,49 @@ class CFGPPCapture:
         return alpha_t * sigma_down, sigma_up, alpha_t
 
 
+def get_predictor(model):
+    """
+    The model's noise predictor, or ``None`` outside a real webUI.
+
+    Neo's own samplers reach for ``model.inner_model.predictor`` unguarded; the offline
+    harness (``knowledge_samplers.md`` §9) drives the sampler functions with a fake
+    denoiser that may not have one, and a missing predictor means "epsilon" everywhere.
+    """
+    return getattr(getattr(model, "inner_model", None), "predictor", None)
+
+
+def half_log_snr_fn(predictor):
+    """``sigma -> log(alpha_t / sigma_t)``, falling back to the epsilon form."""
+    if predictor is None:
+        return lambda sigma: sigma.log().neg()
+    return partial(sigma_to_half_log_snr, model_sampling=predictor)
+
+
+def snr_offset_sigmas(sigmas, predictor):
+    """``offset_first_sigma_for_snr``, tolerating a predictor-less model. No-op on epsilon."""
+    if predictor is None:
+        return sigmas
+    return offset_first_sigma_for_snr(sigmas, predictor)
+
+
+def churn_ceiling(predictor, percent_offset=1e-4):
+    """
+    Largest sigma a predictor can represent, or ``None`` when it is unbounded.
+
+    Epsilon / v-prediction sigmas are unbounded, so churn can inflate them freely. A
+    flow-matching (``const``) predictor's sigma *is* the interpolation coordinate and
+    lives in ``[0, 1]``: ``alpha == 1 - sigma`` goes negative past 1 and
+    ``sigma.logit()`` is ``nan``. Churning by ``sqrt(2)`` from a schedule that starts at
+    1.0 lands there on the very first step, so anything that churns has to clamp.
+    """
+    if getattr(predictor, "prediction_type", None) != "const":
+        return None
+    return float(predictor.percent_to_sigma(percent_offset))
+
+
 def enable_cfgpp(model, extra_args):
     """Install the capture hook into ``extra_args`` (in place, as the stock samplers do)."""
-    predictor = getattr(getattr(model, "inner_model", None), "predictor", None)
+    predictor = get_predictor(model)
     capture = CFGPPCapture(predictor)
     model_options = extra_args.get("model_options", {}).copy()
     extra_args["model_options"] = set_model_options_post_cfg_function(model_options, capture, disable_cfg1_optimization=True)
