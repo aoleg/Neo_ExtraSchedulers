@@ -51,15 +51,29 @@ will do for you, and the defects are preserved deliberately rather than fixed.
 
 #### The churning eight
 
+>[!IMPORTANT]
+>**These eight are for SDXL / SD1.x.** They do not produce coherent images on
+>flow-matching models (Flux, SD3, Qwen-Image, Krea 2) at any usable step count, and that
+>is not a bug you can report - see below.
+
 All eight re-noise the latent to `sigma * 1.414` at the start of every step and denoise it
 again. That churn is the whole point of them: **softer, less fine detail, and artifacts get
 annealed away** instead of being sharpened into the image. If you are chasing a reForge
 result, these are the ones that reproduce it.
 
-It is also why they tolerate aggressive UNet-scaling extensions. RAUNet's scaling-block
-rewrite blotches under every sampler that does not churn, and is clean under these - the
-whole family has been checked against the RAUNet port in both Simple and Advanced modes,
-and all eight are clean in both.
+It is also why they tolerate aggressive UNet-scaling extensions, which is where they earn
+their place. RAUNet's scaling-block rewrite blotches under every sampler that does not
+churn, and is clean under these - the whole family has been checked against the RAUNet port
+in both Simple and Advanced modes, and all eight are clean in both. **SDXL + RAUNet is the
+combination these are worth reaching for.**
+
+On flow-matching models they run, and the churn is mathematically correct there (see
+*Differences from reForge*), but the results are not usable. Throwing away 41% of the
+signal on every step and rebuilding it needs plenty of steps to recover from, and flow
+models are typically run at few steps - more so with a Turbo LoRA. The two `CFG++
+(reForge)` samplers below are the ones to use on those models; `DPM++ SDE CFG++ (reForge)`
+in particular converges in about half the steps of Euler a on Krea 2 raw + Turbo LoRA,
+where too *many* steps burn the image out.
 
 reForge arrives at that churn two different ways, both of them by accident.
 
@@ -108,7 +122,17 @@ These do not churn. They are interesting because of how they wire CFG++ in:
 | `DPM++ SDE CFG++` | `denoised_d = (1 - fac) * uncond + fac * uncond` is just `uncond`, so the entire second-order correction cancels out; and the final derivative is taken from the latent as it stood before the sub-step. Closer to a first-order step with a wasted model call than to DPM-Solver++ SDE. |
 | `DPM++ 3M SDE CFG++` | CFG++ enters by substituting `x -> x + (denoised - uncond_denoised)` - folding the whole guidance delta into the latent rather than taking the derivative from the unconditional prediction - and only into the leading term. The multistep history correction below it is built from plain `denoised` and is extrapolating a trajectory that is not the one being integrated. |
 
-Both want a low CFG scale.
+Both want a low CFG scale. Unlike the churning eight, both work on flow-matching models as
+well as SDXL, and both **converge in noticeably fewer steps than usual** there - so far
+enough that overshooting burns the image out. On Krea 2 raw + Turbo LoRA at 0.5, where
+Euler a / Beta needs 12 steps:
+
+| | steps | note |
+|---|---|---|
+| `DPM++ SDE CFG++ (reForge)` | 6 | good quality; more steps burn out |
+| `DPM++ 3M SDE CFG++ (reForge)` | 5 | narrow - 4 is undercooked, 6 is overburnt; may prefer a weaker Turbo LoRA or none |
+
+Start low and work up rather than the other way around.
 
 reForge's two `DPM++ 2S a CFG++` samplers were ported as well and then dropped: on real
 checkpoints they render a flat grey frame with a faint imprint of the prompt. They were not
@@ -132,6 +156,11 @@ that happened not to work.
   as well. Churning `sigma / alpha` instead and mapping back fixes both at once - nothing to
   clamp, and the result is bit-identical to reForge on epsilon models. reForge never ran
   these on a flow model.
+
+  This makes the churn *correct* on flow models, not *useful* on them: the eight still do
+  not converge to a coherent image there at practical step counts. The fix is worth having
+  because it means the samplers fail for a real reason rather than by handing the model an
+  off-schedule latent, and because the same helper covers `s_churn` on the Euler samplers.
 - The SDE DY variants use a plain seeded noise sampler rather than a Brownian tree. reForge
   builds its tree with `seed=None` - the seed key it looks for is not in the arguments any
   Forge-family webUI passes - so **reForge's SDE DY samplers do not reproduce from a seed**.

@@ -1,5 +1,13 @@
 """
-reForge's "DY" sampler family.
+reForge's "DY" sampler family. **These are SDXL / SD1.x samplers.**
+
+They run on flow-matching models (Flux, SD3, Qwen-Image, Krea 2) and the churn is correct
+there — `apply_churn` handles the coordinate change — but they do not converge to a
+coherent image on those at any practical step count. Re-noising away 41% of the signal
+every step needs a lot of steps to recover from, and flow models are typically run at few,
+more so with a Turbo LoRA. Where they earn their place is SDXL, and particularly SDXL under
+aggressive UNet-scaling extensions: RAUNet's scaling-block rewrite blotches under every
+sampler that does not churn and is clean under all eight, in both Simple and Advanced modes.
 
 reForge (`ldm_patched/k_diffusion/sampling.py`) ships seven samplers with `dy` in the
 name, every one of them documented as "with dynamic thresholding". There is no
