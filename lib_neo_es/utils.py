@@ -3,7 +3,24 @@ from functools import partial
 import torch
 
 from backend.patcher.base import set_model_options_post_cfg_function
-from k_diffusion.sampling import offset_first_sigma_for_snr, sigma_to_half_log_snr, to_d
+from k_diffusion.sampling import half_log_snr_to_sigma, offset_first_sigma_for_snr, sigma_to_half_log_snr, to_d
+
+
+def signal_coefficient(predictor, sigma):
+    """
+    ``alpha_t``, the coefficient on the signal term at ``sigma``.
+
+    Exactly 1 for epsilon / v-prediction models. For a flow-matching (``const``)
+    predictor it is ``1 - sigma``. ``predictor`` must already be ``None`` for anything
+    that is not ``const``.
+    """
+    if predictor is None:
+        return 1.0
+    # sigma == 0 is fully denoised, alpha == 1. Computing it would be 0 * exp(inf) = nan,
+    # which is why the built-in short-circuits the final step instead.
+    if float(sigma) <= 0.0:
+        return 1.0
+    return sigma * sigma_to_half_log_snr(sigma, predictor).exp()
 
 
 class CFGPPCapture:
@@ -32,13 +49,7 @@ class CFGPPCapture:
         return args["denoised"]
 
     def alpha(self, sigma):
-        if self.predictor is None:
-            return 1.0
-        # sigma == 0 is fully denoised, alpha == 1. Computing it would be 0 * exp(inf) = nan,
-        # which is why the built-in short-circuits the final step instead.
-        if float(sigma) <= 0.0:
-            return 1.0
-        return sigma * sigma_to_half_log_snr(sigma, self.predictor).exp()
+        return signal_coefficient(self.predictor, sigma)
 
     def noise(self, x, sigma):
         """The old ``last_noise_uncond``: the uncond prediction expressed as a derivative."""
@@ -96,6 +107,60 @@ def churn_ceiling(predictor, percent_offset=1e-4):
     if getattr(predictor, "prediction_type", None) != "const":
         return None
     return float(predictor.percent_to_sigma(percent_offset))
+
+
+class EpsCoords:
+    """
+    Maps a flow-matching latent into epsilon-model coordinates, and back.
+
+    A solver written for an epsilon model assumes ``x = x0 + sigma * noise``. A
+    flow-matching model gives ``x = alpha * x0 + sigma * noise`` with ``alpha = 1 - sigma``,
+    but dividing through by alpha recovers the epsilon form exactly::
+
+        x_eps     = x / alpha
+        sigma_eps = sigma / alpha
+
+    and the ``denoised`` / ``uncond_denoised`` predictions are ``x0`` estimates, unchanged
+    by the transform. So an epsilon-form solver body can be run verbatim on
+    ``(x_eps, sigmas_eps)`` and is then correct on both model families - which is what this
+    is for. The samplers it serves are written in terms that have no ``to_d`` to route
+    through ``CFGPPCapture.step``, so carrying alpha term by term is not available to them.
+
+    Substituting this into Neo's ``sample_dpmpp_3m_sde`` reproduces its ``alpha_t``
+    coefficients identically, term for term, which is the check that the transform is the
+    same one the built-ins apply by hand.
+
+    On epsilon models every conversion short-circuits and returns its argument untouched,
+    so those results are bit-identical to the untransformed body.
+    """
+
+    def __init__(self, predictor, sigmas):
+        self.predictor = predictor if getattr(predictor, "prediction_type", None) == "const" else None
+        self.is_identity = self.predictor is None
+        # sigma == 1 is alpha == 0, i.e. sigma_eps == inf. Every flow schedule starts there.
+        self.sigmas = snr_offset_sigmas(sigmas, self.predictor)
+        self.sigmas_eps = self.sigmas if self.is_identity else self.sigmas / self._alphas(self.sigmas)
+
+    def _alphas(self, sigmas):
+        alphas = torch.ones_like(sigmas)
+        nonzero = sigmas > 0
+        alphas[nonzero] = sigmas[nonzero] * sigma_to_half_log_snr(sigmas[nonzero], self.predictor).exp()
+        return alphas
+
+    def alpha(self, sigma):
+        return signal_coefficient(self.predictor, sigma)
+
+    def to_eps(self, x, sigma):
+        return x if self.is_identity else x / self.alpha(sigma)
+
+    def from_eps(self, x, sigma):
+        return x if self.is_identity else x * self.alpha(sigma)
+
+    def sigma_from_eps(self, sigma_eps):
+        """``sigma_eps -> sigma``, for sub-step sigmas the solver invents mid-step."""
+        if self.is_identity:
+            return sigma_eps
+        return half_log_snr_to_sigma(sigma_eps.log().neg(), self.predictor)
 
 
 def enable_cfgpp(model, extra_args):
