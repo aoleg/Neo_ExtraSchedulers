@@ -76,9 +76,15 @@ def first_element(x):
     return x.reshape(-1)[0].item()
 
 
-def churn_generator(x, s_churn):
-    """Deterministic CPU generator for sigma churn, seeded off the initial latent."""
-    if s_churn <= 0.0:
+def churn_generator(x, s_churn, *, always=False):
+    """Deterministic CPU generator for sigma churn, seeded off the initial latent.
+
+    ``always`` is for the reForge-flavoured samplers, whose gamma has a floor of
+    ``sqrt(2) - 1`` and so churns even at ``s_churn = 0`` - they need a generator
+    regardless of the setting.
+    """
+
+    if s_churn <= 0.0 and not always:
         return None
     seed = (int(first_element(x)) * 1234567890) % 65536
     return torch.Generator(device="cpu").manual_seed(seed)

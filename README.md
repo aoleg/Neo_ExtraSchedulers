@@ -22,11 +22,48 @@ Adds six new schedulers to the dropdown list:
 
 The expression is entered in the **Extra Schedulers** accordion, below the usual generation settings.
 
-Adds four new samplers:
+Adds six new samplers:
 * Euler Dy CFG++ (based on Euler Dy by Koishi-Star)
 * Euler SMEA Dy CFG++ (...)
+* Euler Dy CFG++ (reForge) - see below
+* Euler SMEA Dy CFG++ (reForge) - see below
 * Refined Exponential Solver (credit: Katherine Crowson, Birch-san, Clybius)
 * DPM++ 4M SDE (credit: Clybius)
+
+#### The (reForge) variants
+
+reForge computes the churn coefficient for these two samplers with `max`, not `min`:
+
+```python
+gamma = max(s_churn / (len(sigmas) - 1), 2**0.5 - 1)
+```
+
+With its shipped defaults (`s_churn = 0`, `s_dy_pow = -1`) that pins gamma at **0.4142 on
+every step** instead of 0, so the latent is re-noised to `sigma * 1.414` each step and
+denoised again. Almost certainly a min/max slip inherited from the original, but not a
+small one: it is the defining character of those samplers, and it changes the image
+substantially rather than subtly.
+
+Because it is a genuinely different effect, it is offered as an extra pair of samplers
+rather than as a correction to the two above:
+
+| | churn at default settings | character |
+|---|---|---|
+| `Euler Dy CFG++` | none (`min`, gamma 0) | sharper, more fine detail |
+| `Euler Dy CFG++ (reForge)` | gamma 0.4142 every step | softer, less detail, anneals artifacts away |
+
+The re-noising is why the reForge variants tolerate aggressive UNet-scaling extensions -
+RAUNet's scaling-block rewrite blotches under every sampler that does not churn, and is
+clean under these. If you are chasing a reForge result, this is the pair that reproduces it.
+
+Both variants keep this extension's `cfgpp.step`, which carries the signal coefficient, so
+unlike reForge's originals they are also correct on flow-matching models. On epsilon
+models (SD1.x, SDXL) the two expressions are identical.
+
+`s_churn` still applies on top: it only raises gamma above the 0.4142 floor. The internal
+`s_dy_pow` (default `-1.0`, which disables reForge's gamma decay) and `s_extra_steps`
+(default `True`) are function arguments rather than UI settings, matching reForge's
+shipped values.
 
 **Euler a CFG++** and **Euler CFG++** used to be part of this extension too. Forge Neo now ships both
 itself, and its versions also work with flow-matching models, so the extension defers to them - it
