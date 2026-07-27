@@ -28,7 +28,7 @@ Adds four new samplers:
 * Refined Exponential Solver (credit: Katherine Crowson, Birch-san, Clybius)
 * DPM++ 4M SDE (credit: Clybius)
 
-...and twelve ported from [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge)
+...and ten ported from [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge)
 - see below. Eight of them churn:
 * Euler Dy CFG++ (reForge)
 * Euler SMEA Dy CFG++ (reForge)
@@ -39,9 +39,7 @@ Adds four new samplers:
 * DPM++ 3M SDE DY (reForge)
 * DPM++ 3M DY (reForge)
 
-...and four have broken CFG++ arithmetic instead:
-* DPM++ 2S a CFG++ (reForge)
-* DPM++ 2S a CFG++ Dyn (reForge)
+...and two have broken CFG++ arithmetic instead:
 * DPM++ SDE CFG++ (reForge)
 * DPM++ 3M SDE CFG++ (reForge)
 
@@ -101,36 +99,31 @@ one that does not want a low CFG scale. `DPM++ 3M DY (reForge)` is `DPM++ 3M SDE
 `DPM++ 2M SDE DY (reForge)` exists in reForge's source but was never added to its sampler
 list, so it has not been selectable there.
 
-#### The broken four
+#### The broken two
 
-These do not churn. They are interesting because of how they wire CFG++ in: all four
-substitute
+These do not churn. They are interesting because of how they wire CFG++ in:
 
-```python
-x  ->  x + (denoised - uncond_denoised)
-```
-
-into an otherwise stock DPM-Solver++ body - folding the entire guidance delta into the
-latent before propagating it, rather than taking the derivative from the unconditional
-prediction the way CFG++ is supposed to. It is not a form that appears in the CFG++ paper
-or in Comfy. On top of that:
-
-| | what else is wrong with it |
+| | what is wrong with it |
 |---|---|
-| `DPM++ 2S a CFG++` | The substituted expression is written out twice per step with a model call in between, so the second copy picks up the *sub-step's* uncond rather than the step's. |
-| `DPM++ 2S a CFG++ Dyn` | Same, plus a midpoint ratio of `sinh(1 + ...)` - underived, unbounded, and at default settings ~1.175, which puts the second model evaluation *past* the sigma the step lands on. |
-| `DPM++ SDE CFG++` | `denoised_d = (1 - fac) * uncond + fac * uncond` is just `uncond`, so the entire second-order correction cancels; and the final derivative is taken from the latent as it stood before the sub-step. Closer to a first-order step with a wasted model call than to DPM-Solver++ SDE. |
-| `DPM++ 3M SDE CFG++` | The guidance delta goes into the leading term only - the multistep history correction below it is built from plain `denoised` and is extrapolating a trajectory that is not the one being integrated. |
+| `DPM++ SDE CFG++` | `denoised_d = (1 - fac) * uncond + fac * uncond` is just `uncond`, so the entire second-order correction cancels out; and the final derivative is taken from the latent as it stood before the sub-step. Closer to a first-order step with a wasted model call than to DPM-Solver++ SDE. |
+| `DPM++ 3M SDE CFG++` | CFG++ enters by substituting `x -> x + (denoised - uncond_denoised)` - folding the whole guidance delta into the latent rather than taking the derivative from the unconditional prediction - and only into the leading term. The multistep history correction below it is built from plain `denoised` and is extrapolating a trajectory that is not the one being integrated. |
 
-All four want a low CFG scale.
+Both want a low CFG scale.
+
+reForge's two `DPM++ 2S a CFG++` samplers were ported as well and then dropped: on real
+checkpoints they render a flat grey frame with a faint imprint of the prompt. They were not
+worth chasing, because their sub-step algebra collapses back to *exactly* a correct CFG++
+Euler step and the rest differs from correct CFG++ only by small terms - so there was no
+distinctive broken behaviour in them to keep, just a near-duplicate of a correct sampler
+that happened not to work.
 
 #### Differences from reForge
 
 - The CFG++ samplers work on flow-matching models (Flux, SD3, Qwen-Image, Krea 2) as well
   as epsilon-prediction ones. The Euler ones carry the signal coefficient directly; the
-  broken four are not written in a form that allows that, so they run in epsilon
-  coordinates instead - which is exactly equivalent on epsilon models, checked against a
-  literal transcription of reForge's code and bit-identical to it there.
+  broken two are not written in a form that allows that, so they run in epsilon coordinates
+  instead - which is exactly equivalent on epsilon models, checked against a literal
+  transcription of reForge's code and bit-identical to it there.
 - Churn is clamped to the predictor's sigma range. Flow-matching sigmas live in `[0, 1]`
   and their schedules start at 1.0, so an unclamped `sigma * 1.414` would leave the domain
   on the first step. reForge never ran these on such a model.
@@ -138,7 +131,6 @@ All four want a low CFG scale.
   builds its tree with `seed=None` - the seed key it looks for is not in the arguments any
   Forge-family webUI passes - so **reForge's SDE DY samplers do not reproduce from a seed**.
   These do, and they also give the same result at any batch size.
-- `DPM++ 2S a CFG++ Dyn` works at `eta = 0`. reForge's raises `AttributeError` there.
 - reForge's `s_extra_steps` option is dropped from the six DY samplers. All of them read it;
   none of them use it.
 
