@@ -1,4 +1,5 @@
 from lib_neo_es.extra_samplers.clybius_dpmpp_4m_sde import sample_clyb_4m_sde_momentumized
+from lib_neo_es.extra_samplers.er_sde import sample_er_sde_ode, sample_er_sde_reverse_time
 from lib_neo_es.extra_samplers.res_solver import sample_res_solver
 from lib_neo_es.extra_samplers.samplers_cfgpp import (
     sample_euler_ancestral_cfgpp,
@@ -38,4 +39,6 @@ __sampler_funcs__ = [
     sample_dpmpp_3m_dy_reforge,
     sample_dpmpp_sde_cfg_pp_reforge,
     sample_dpmpp_3m_sde_cfg_pp_reforge,
+    sample_er_sde_reverse_time,
+    sample_er_sde_ode,
 ]

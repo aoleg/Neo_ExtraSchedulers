@@ -43,6 +43,58 @@ Adds four new samplers:
 * DPM++ SDE CFG++ (reForge)
 * DPM++ 3M SDE CFG++ (reForge)
 
+...and two members of the ER-SDE family that Forge Neo's own **ER SDE** entry cannot reach:
+* ER SDE (Reverse-time)
+* ER SDE (ODE)
+
+### The ER SDE pair ###
+
+Forge Neo already ships the solver from *Elucidating the Solution Space of Extended
+Reverse-Time SDE for Diffusion Models* ([arXiv:2309.06169](https://arxiv.org/abs/2309.06169),
+Cui et al.) as the **ER SDE** entry in the sampler dropdown. What it does not expose is the
+argument the paper is actually about.
+
+The result of that paper is that *every* reverse-time SDE sharing the model's marginals is
+picked out by a single free function — a noise scale function `h(λ)` — so one solver body
+covers a whole family. `h` enters in two places: the step ratio `r = h(λ_t) / h(λ_s)`, and
+the noise injected each step, `sqrt(λ_t² − λ_s²·r²)`. Neo's entry hardcodes the paper's
+empirically tuned `h`. These two samplers are the other members that ComfyUI's
+`SamplerER_SDE` node can select and Neo's entry cannot:
+
+| | `h(λ)` | |
+|---|---|---|
+| `ER SDE` (built in) | `λ·(e^(λ^0.3) + 10)` | the paper's tuned scaler |
+| `ER SDE (Reverse-time)` | `λ^(eta+1)` | the classical reverse-time SDE at `eta = 1` |
+| `ER SDE (ODE)` | `λ` | the noise term cancels; deterministic probability flow |
+
+**Reverse-time** injects markedly more noise per step than the built-in — about **1.7×** on
+a mid-schedule flow step (sigma 0.90 → 0.78). That is the point of it: more per-step
+re-noising reads as grain and skin/material texture rather than the smoothed look the tuned
+scaler gives, which is why it has a following on Krea 2 and Flux at low step counts.
+
+Three controls, and only one of them is new:
+
+* **Eta** (*Settings ▸ Sampler Parameters*, needs `--adv-samplers`) is the exponent, not a
+  blend weight. 1.0 is the canonical setting and the default; 0 turns the sampler into the
+  ODE. It goes to infotext automatically when it is not 1.0.
+* **Sigma noise** (same place) scales the injected term directly. It is unusually sensitive
+  here — **0.95 ~ 1.05** is the whole useful range, lower reading cleaner and higher
+  grainier. Forge's slider stops at 1.1, which is convenient.
+* **ER SDE max stage** in the **Extra Schedulers** accordion is the solver order: 1 is
+  exponential Euler, 2 and 3 add the multistep correction terms. 3 is the default and is
+  usually right. It is written to infotext when it is not 3.
+
+`ER SDE (ODE)` is a separate entry rather than a note telling you to set Eta to zero,
+because Eta is global and shared with every ancestral sampler. It is *not* the same as the
+built-in at `s_noise = 0`: that drops the noise while keeping the tuned scaler in `r`, which
+is a different trajectory and not a marginal-preserving one.
+
+>[!NOTE]
+>Reproducing a ComfyUI workflow needs more than the sampler. Krea 2 on Forge Neo is pinned
+>at `mu = 1.15` (`krea.py` does not enable the Shift slider), so the same nominal Beta
+>schedule at the same step count is not necessarily the same sigma curve as Comfy's.
+>An `s_noise` value calibrated over there should be expected to need re-tuning here.
+
 ### The (reForge) variants ###
 
 These are ports of samplers that are, one way or another, **wrong**. They are here because
