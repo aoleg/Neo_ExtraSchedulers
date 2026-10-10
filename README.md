@@ -6,12 +6,13 @@
 >not for old Forge. For some related stuff in old Forge, see my old [OverrideScheduler extension](https://github.com/DenOfEquity/SchedRide).
 
 ### What do? ###
-Adds six new schedulers to the dropdown list:
+Adds seven new schedulers to the dropdown list:
 * cosine: follows a, you guessed it, cosine curve. Initial drop is relatively slow.
 * cosine-exponential blend: starts cosine, ends up exponential (long tail).
 * phi: (based on original by [Extraltodeus](https://github.com/Extraltodeus/sigmas_tools_and_the_golden_scheduler))
 * Laplace: (credit Tiankai et al. (2024), via Comfy)
 * Karras Dynamic: (via yoinked-h)
+* Qwen Image 2.1 Turbo: the eight-step schedule shipped with the distilled model, verbatim. See below.
 * custom: either a list of sigmas [1.0, 0.6, 0.25, 0.1, 0.0] or an expression that will be evaluated for each sampling step. A list will be log-linear interpolated to the number of sampling steps. A list starting with 1.0 and ending with 0.0 will be scaled between sigma_max and sigma_min. Otherwise list will be interpreted as is.
   * *m*: minimum sigma (adjustable in **Settings**, usually ~0.03)
   * *M*: maximum sigma (adjustable in **Settings**, usually ~14.6)
@@ -46,6 +47,36 @@ Adds four new samplers:
 ...and two members of the ER-SDE family that Forge Neo's own **ER SDE** entry cannot reach:
 * ER SDE (Reverse-time)
 * ER SDE (ODE)
+
+### Qwen Image 2.1 Turbo ###
+
+The distilled [Qwen Image 2.1 Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) ships its own
+eight-step schedule as `sample_sigmas` in `model_index.json`:
+
+`1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0`
+
+Its scheduler config has shift 1.0 and no dynamic shifting, so diffusers uses these numbers as
+they are. Forge Neo's Qwen 2.1 engine instead applies a resolution-dependent shift to every
+schedule that is derived from the model's sigma table (Normal, Simple, Uniform, Beta, Turbo,
+FlowMatchEulerDiscrete, and so "Automatic"), which is the schedule for the base model, not the
+Turbo. This scheduler bypasses that: it returns the list above, and Forge Neo passes a flow
+model's sigma to the transformer unchanged, so the model sees exactly the official timesteps.
+
+* **8 steps, CFG 1.0** is the schedule it was distilled for. The step count is yours to set.
+* Any other step count is log-linearly interpolated from the list, the way *Align Your Steps*
+  does it. That is a guess the model was not trained for, so treat it as experimental.
+* Turn **Discard penultimate sigma** off (*Settings ▸ Sampler Parameters*). It requests one
+  extra step and drops one, so the result is no longer the literal schedule.
+* *Schedule min/max sigma* and *rho* are ignored; the list is absolute.
+* Hires fix and img2img slice the list by denoising strength like any other schedule. The list
+  itself is resolution-independent, as the official config is.
+* The `custom` scheduler cannot reproduce it: the nine entries get re-interpolated onto 8 steps,
+  and at 9 steps the trailing 0.0 is rescaled to sigma_min and costs an extra model call.
+* Of the built-ins, *Linear Quadratic* lands closest, but it stalls near sigma 0.98 for four
+  steps and is up to 0.08 high mid-schedule.
+
+It runs on any flow-matching model (Krea 2, Flux, Z-Image), but there it is only a Turbo-shaped
+curve, not a schedule those models were tuned for. On SDXL and SD1.5 it is meaningless.
 
 ### The ER SDE pair ###
 

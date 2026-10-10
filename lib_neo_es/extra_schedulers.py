@@ -129,6 +129,41 @@ def custom_scheduler(n, sigma_min, sigma_max, device):
     return torch.cat([sigmas, sigmas.new_zeros([1])])
 
 
+# Qwen/Qwen-Image-2.1-Turbo, model_index.json "sample_sigmas". The repo's scheduler config has
+# shift 1.0 and no dynamic shifting, so diffusers uses these values as-is; Forge Neo's
+# PredictionFlux maps sigma to the model timestep unchanged, so returning them literally
+# reproduces the official schedule. Resolution-independent, so hires fix reuses it as-is.
+QWEN21_TURBO_SIGMAS = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]
+
+
+def _loglinear_interp(t_steps, num_steps):
+    """Log-linear interpolation of a decreasing list of positive sigmas (as in Align Your Steps)."""
+    xs = numpy.linspace(0, 1, len(t_steps))
+    ys = numpy.log(numpy.asarray(t_steps, dtype=numpy.float64)[::-1])
+
+    new_xs = numpy.linspace(0, 1, num_steps)
+    new_ys = numpy.interp(new_xs, xs, ys)
+
+    return numpy.exp(new_ys)[::-1].copy()
+
+
+@scheduler_metadata("qwen21_turbo", "Qwen Image 2.1 Turbo")
+def qwen21_turbo_scheduler(n, sigma_min, sigma_max, device):
+    """
+    The eight-step schedule shipped with Qwen Image 2.1 Turbo (CFG 1).
+
+    ``sigma_min`` / ``sigma_max`` are ignored: the list is absolute. At 8 steps it is returned
+    verbatim; any other count is log-linearly interpolated from it, which is a guess the model
+    was not distilled for. "Discard penultimate sigma" requests one extra step, so it must be
+    off for the literal schedule.
+    """
+    sigmas = QWEN21_TURBO_SIGMAS
+    if n != len(sigmas):
+        sigmas = _loglinear_interp(sigmas, n)
+    sigmas = torch.tensor(list(sigmas) + [0.0], dtype=torch.float32, device=device)
+    return sigmas
+
+
 __scheduler_funcs__ = [
     cosine_scheduler,
     cosexpblend_scheduler,
@@ -136,4 +171,5 @@ __scheduler_funcs__ = [
     get_sigmas_laplace,
     get_sigmas_karras_dynamic,
     custom_scheduler,
+    qwen21_turbo_scheduler,
 ]
