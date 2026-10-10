@@ -75,6 +75,15 @@ model's sigma to the transformer unchanged, so the model sees exactly the offici
 * Of the built-ins, *Linear Quadratic* lands closest, but it stalls near sigma 0.98 for four
   steps and is up to 0.08 high mid-schedule.
 
+**Resolution matters.** The list was distilled at about one megapixel, and that is where it
+earns its keep: in seed-matched tests at 1024x1024 it rendered the Spasskaya clock face and the
+small background faces cleanly where *Linear Quadratic* smeared them. At 1280x1728 the order
+flipped and *Linear Quadratic* gave the more coherent scene. Its four extra steps near sigma 0.98
+act like the larger schedule shift the base model would apply at that size, which the fixed list
+cannot do. So: this scheduler at native size, *Linear Quadratic* when pushing the resolution, or
+try this scheduler at 10 to 12 steps there, since the interpolated list spends the extra steps at
+the top of the schedule.
+
 It runs on any flow-matching model (Krea 2, Flux, Z-Image), but there it is only a Turbo-shaped
 curve, not a schedule those models were tuned for. On SDXL and SD1.5 it is meaningless.
 
