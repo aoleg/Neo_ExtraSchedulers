@@ -164,6 +164,68 @@ def qwen21_turbo_scheduler(n, sigma_min, sigma_max, device):
     return sigmas
 
 
+class Krea2Reference:
+    """
+    The image token count the Krea 2 Reference scheduler shifts for.
+
+    ``get_sigmas`` hands a scheduler only ``n`` and the sigma bounds (width and height go to
+    the built-in "Flux2" alone, by label), so the extension's script records the latent size
+    of the pass about to run in ``process_before_every_sampling``, which fires right before
+    the first pass, the hires pass and img2img. Until it has fired once, 1024x1024.
+    """
+
+    # krea-ai/krea-2 sampling.py: minres=256, maxres=1280, y1=0.5, y2=1.15, and
+    # x = (res // (ae.compression * patch))**2 with compression 8 and patch 2.
+    MIN_TOKENS, MAX_TOKENS = (256 // 16) ** 2, (1280 // 16) ** 2  # 256, 6400
+    MIN_MU, MAX_MU = 0.5, 1.15
+
+    DEFAULT_TOKENS = (1024 // 16) ** 2  # 4096
+    tokens = DEFAULT_TOKENS
+
+    @classmethod
+    def mu(cls, tokens=None) -> float:
+        """Linear in the token count, unclamped, as in the reference. 0.906 at 1024x1024."""
+        tokens = cls.tokens if tokens is None else tokens
+        slope = (cls.MAX_MU - cls.MIN_MU) / (cls.MAX_TOKENS - cls.MIN_TOKENS)
+        return slope * tokens + (cls.MIN_MU - slope * cls.MIN_TOKENS)
+
+    @staticmethod
+    def tokens_of_latent(shape) -> int:
+        """Image tokens of a latent: the DiT pads each spatial dim up to the patch size 2."""
+        h, w = shape[-2], shape[-1]
+        return math.ceil(h / 2) * math.ceil(w / 2)
+
+
+def krea2_reference_sigmas(n: int, tokens: int) -> torch.Tensor:
+    """
+    The schedule of krea-ai/krea-2 sampling.py, ``timesteps()``::
+
+        ts = linspace(1, 0, steps + 1)
+        ts = exp(mu) / (exp(mu) + (1 / ts - 1))
+
+    which is ``flux_time_shift(mu, 1.0, t)`` over the same grid, with ``mu`` from the image
+    size. The final 0 is written directly rather than computed, since ``1 / 0`` is inf.
+    """
+    mu = Krea2Reference.mu(tokens)
+    t = torch.linspace(1.0, 0.0, n + 1, dtype=torch.float64)
+    sigmas = torch.zeros_like(t)
+    inner = t[:-1]
+    sigmas[:-1] = math.exp(mu) / (math.exp(mu) + (1.0 / inner - 1.0))
+    return sigmas.float()
+
+
+@scheduler_metadata("krea2_reference", "Krea 2 Reference")
+def krea2_reference_scheduler(n, sigma_min, sigma_max, device):
+    """
+    The resolution-adaptive schedule of the official Krea 2 sampler.
+
+    ``sigma_min`` / ``sigma_max`` are ignored: the curve runs from 1 to 0 in the model's own
+    sigma units, which Forge Neo passes to the transformer unchanged. The step count is the
+    grid; the resolution sets the shift ``mu``. Nothing depends on the model's fixed shift.
+    """
+    return krea2_reference_sigmas(n, Krea2Reference.tokens).to(device)
+
+
 __scheduler_funcs__ = [
     cosine_scheduler,
     cosexpblend_scheduler,
@@ -172,4 +234,5 @@ __scheduler_funcs__ = [
     get_sigmas_karras_dynamic,
     custom_scheduler,
     qwen21_turbo_scheduler,
+    krea2_reference_scheduler,
 ]

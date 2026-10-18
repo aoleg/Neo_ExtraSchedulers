@@ -6,13 +6,14 @@
 >not for old Forge. For some related stuff in old Forge, see my old [OverrideScheduler extension](https://github.com/DenOfEquity/SchedRide).
 
 ### What do? ###
-Adds seven new schedulers to the dropdown list:
+Adds eight new schedulers to the dropdown list:
 * cosine: follows a, you guessed it, cosine curve. Initial drop is relatively slow.
 * cosine-exponential blend: starts cosine, ends up exponential (long tail).
 * phi: (based on original by [Extraltodeus](https://github.com/Extraltodeus/sigmas_tools_and_the_golden_scheduler))
 * Laplace: (credit Tiankai et al. (2024), via Comfy)
 * Karras Dynamic: (via yoinked-h)
 * Qwen Image 2.1 Turbo: the eight-step schedule shipped with the distilled model, verbatim. See below.
+* Krea 2 Reference: the official Krea 2 sampler's schedule, with its shift derived from the image size. See below.
 * custom: either a list of sigmas [1.0, 0.6, 0.25, 0.1, 0.0] or an expression that will be evaluated for each sampling step. A list will be log-linear interpolated to the number of sampling steps. A list starting with 1.0 and ending with 0.0 will be scaled between sigma_max and sigma_min. Otherwise list will be interpreted as is.
   * *m*: minimum sigma (adjustable in **Settings**, usually ~0.03)
   * *M*: maximum sigma (adjustable in **Settings**, usually ~14.6)
@@ -86,6 +87,57 @@ the top of the schedule.
 
 It runs on any flow-matching model (Krea 2, Flux, Z-Image), but there it is only a Turbo-shaped
 curve, not a schedule those models were tuned for. On SDXL and SD1.5 it is meaningless.
+
+### Krea 2 Reference ###
+
+The schedule of the official [krea-ai/krea-2](https://github.com/krea-ai/krea-2) sampler
+(`sampling.py`, `timesteps()`): an even grid of `steps + 1` points from 1 to 0, pushed through
+the Flux time shift `exp(mu) / (exp(mu) + (1/t - 1))`, where `mu` is linear in the number of
+image tokens, `(width/16) * (height/16)`:
+
+| image | tokens | mu |
+|---|---|---|
+| 256x256 | 256 | 0.50 |
+| 768x768 | 2304 | 0.72 |
+| 1024x1024 | 4096 | 0.91 |
+| 1280x1280 | 6400 | 1.15 |
+| 2048x2048 | 16384 | 2.21 |
+
+The line is not clamped above 1280x1280, exactly as upstream. Krea states the Raw model was
+trained up to about 1k, so very large single-pass renders are outside what it was tuned for.
+
+**Why Forge Neo cannot do this on its own.** Forge Neo sets Krea 2 up with a fixed `shift` of
+1.15, in `mu` units, and the Krea engine does not enable the Shift slider, so every schedule that
+reads the model's sigma table (Normal, Simple, Uniform, Beta, Turbo, "Automatic") is the
+1280x1280 curve at every resolution. *FlowMatchEulerDiscrete* is further off: it takes the same
+1.15 as a linear multiplier instead of a log shift, and ends on a sigma of 0.001. Forge Neo
+passes a flow model's sigma to the transformer unchanged, so a scheduler that returns its own
+sigmas, as this one does, bypasses the fixed shift completely. Measured at 1024x1024:
+
+| schedule | sigma at mid-run | last sigma before 0 (28 / 52 steps) | max deviation from reference |
+|---|---|---|---|
+| Krea 2 Reference (mu 0.906) | 0.712 | 0.084 / 0.046 | 0 |
+| Simple (mu 1.15) | 0.760 | 0.105 / 0.059 | 0.061 |
+| FlowMatchEulerDiscrete | 0.52 | 0.001 / 0.001 | 0.20 to 0.21 |
+
+* **Raw (base) is what this is for.** Krea's own README pins `mu = 1.15` for the Turbo
+  checkpoint, so for Turbo the reference schedule *is* Forge Neo's *Simple*: at 1280x1280 the
+  two are identical, and at every other size Simple is the pinned Turbo curve while this
+  scheduler follows the resolution. On Turbo, treat it as an experiment, not a reference.
+* **Step count** only sets the grid. Upstream `mu` does not depend on the number of steps (the
+  built-in *Flux2* scheduler's does; this one is not that). 28 is the upstream default, 52 the
+  README's Raw example.
+* **Hires fix and img2img** recompute `mu` from the latent of the pass about to run, so the
+  hires pass gets the shift for its own size, then slice by denoising strength as usual.
+* Each image records the value used as **Krea2 mu** (and **Krea2 hires mu**) in its infotext.
+  If it reads 0.9062 at a size other than 1024x1024, the size hook did not fire; please report.
+* Turn **Discard penultimate sigma** off (*Settings ▸ Sampler Parameters*). It requests one
+  extra step and drops one, which breaks the match with the reference.
+* *Schedule min/max sigma* and *rho* are ignored; the curve is absolute, 1 to 0.
+* Euler is the sampler upstream uses. Any other sampler runs on the same sigmas.
+
+It runs on any flow-matching model, but the `mu` line is Krea 2's. On SDXL and SD1.5 it is
+meaningless.
 
 ### The ER SDE pair ###
 
