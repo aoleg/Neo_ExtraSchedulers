@@ -6,7 +6,7 @@
 >not for old Forge. For some related stuff in old Forge, see my old [OverrideScheduler extension](https://github.com/DenOfEquity/SchedRide).
 
 ### What do? ###
-Adds eight new schedulers to the dropdown list:
+Adds twelve new schedulers to the dropdown list:
 * cosine: follows a, you guessed it, cosine curve. Initial drop is relatively slow.
 * cosine-exponential blend: starts cosine, ends up exponential (long tail).
 * phi: (based on original by [Extraltodeus](https://github.com/Extraltodeus/sigmas_tools_and_the_golden_scheduler))
@@ -14,6 +14,8 @@ Adds eight new schedulers to the dropdown list:
 * Karras Dynamic: (via yoinked-h)
 * Qwen Image 2.1 Turbo: the eight-step schedule shipped with the distilled model, verbatim. See below.
 * Krea 2 Reference: the official Krea 2 sampler's schedule, with its shift derived from the image size. See below.
+* Power Shift and Radiance Shift: a power curve over the model's own timesteps, adjustable in the accordion (Radiance Shift is a fixed preset). See below.
+* From Points and PCHIP: a list of absolute sigmas interpolated to the step count, linearly or with a monotone spline. For flow models. See below.
 * custom: either a list of sigmas [1.0, 0.6, 0.25, 0.1, 0.0] or an expression that will be evaluated for each sampling step. A list will be log-linear interpolated to the number of sampling steps. A list starting with 1.0 and ending with 0.0 will be scaled between sigma_max and sigma_min. Otherwise list will be interpreted as is.
   * *m*: minimum sigma (adjustable in **Settings**, usually ~0.03)
   * *M*: maximum sigma (adjustable in **Settings**, usually ~14.6)
@@ -138,6 +140,16 @@ sigmas, as this one does, bypasses the fixed shift completely. Measured at 1024x
 
 It runs on any flow-matching model, but the `mu` line is Krea 2's. On SDXL and SD1.5 it is
 meaningless.
+
+### Power Shift ###
+
+Ported from [ComfyUI_PowerShiftScheduler](https://github.com/silveroxides/ComfyUI_PowerShiftScheduler) by silveroxides (MIT), which builds on Clybius's InverseSquared scheduler. The names match ComfyUI's (`power_shift`, `radiance_shift`, `sigma_curve_from_points`, `sigma_curve_pchip`), and each scheduler gives the same sigmas as the ComfyUI original.
+
+* **Power Shift** takes `x = (step / steps) ** midpoint_shift` and uses `(1 - x ** power) ** power` as a position in the model's sigma table, as **Beta** does. A flow model's shift therefore still applies. **power** (default 2.0) and **midpoint shift** (default 1.0) are in the **Extra Schedulers** accordion and go to the infotext when they differ from the defaults.
+* **Radiance Shift** is the same curve with power 2.4 and midpoint shift 0.98. It computes one extra step and drops the penultimate sigma itself, as ComfyUI's scheduler does, so with *Discard penultimate sigma* on a second one is dropped.
+* At high step counts neighbouring steps can land on the same timestep. Like Beta, both then return fewer steps than asked for.
+* **From Points** interpolates the list in the accordion linearly over its index to the step count. **PCHIP** uses a monotone cubic spline, which does not overshoot. At as many steps as there are points the list is used as is. The default is an 8-step turbo curve, `1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875`, then 0. A list with fewer than two values falls back to it. The list used goes to the infotext.
+* From Points and PCHIP are absolute: the model and *Schedule min/max sigma* are ignored, so they are for flow models, where sigma runs from 1 to 0. Unlike **custom**, the list is not log-interpolated and not rescaled.
 
 ### The ER SDE pair ###
 

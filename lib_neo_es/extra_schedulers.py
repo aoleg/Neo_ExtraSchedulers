@@ -3,6 +3,12 @@ import math
 import numpy
 import torch
 
+from lib_neo_es.power_shift import (
+    power_shift_scheduler,
+    radiance_shift_scheduler,
+    sigma_curve_from_points_scheduler,
+    sigma_curve_pchip_scheduler,
+)
 from lib_neo_es.utils import scheduler_metadata
 
 
@@ -235,4 +241,8 @@ __scheduler_funcs__ = [
     custom_scheduler,
     qwen21_turbo_scheduler,
     krea2_reference_scheduler,
+    power_shift_scheduler,
+    radiance_shift_scheduler,
+    sigma_curve_from_points_scheduler,
+    sigma_curve_pchip_scheduler,
 ]
