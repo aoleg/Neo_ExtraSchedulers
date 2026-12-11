@@ -84,6 +84,21 @@ def _preset() -> str:
     return getattr(shared.opts, "forge_preset", None)
 
 
+def _profile(preset):
+    """
+    The Adaptive Smooth profile for a UI preset. Forge Neo since its presets rewrite names a
+    preset apart from its architecture ("Qwen-Image-2.1" is "qwen21", a user's copy too);
+    before it the preset was the architecture.
+    """
+    try:
+        from modules_forge import main_entry
+
+        found = getattr(main_entry, "ALL_PRESETS", {}).get(preset)
+    except Exception:
+        found = None
+    return adaptive_smooth.profile_of_preset(found.arch if found is not None else preset)
+
+
 def _shown(tail: float) -> str:
     return f"{tail:.3f}"
 
@@ -99,7 +114,7 @@ def _typed(text):
 
 def _tail_state(preset, smoothness) -> dict:
     """The tail box for a UI preset and a slider position: the value, and which model it is for."""
-    profile = adaptive_smooth.profile_of_preset(preset)
+    profile = _profile(preset)
     if profile is None:
         return dict(value="", label=TAIL_WITHOUT_PROFILE, interactive=False)
     return dict(value=_shown(adaptive_smooth.tail_of(profile, smoothness)), label=f"Tail ({profile.label})", interactive=True)
@@ -119,7 +134,7 @@ def _tail_typed(text, smoothness):
     tail out of range goes to the nearest end; anything that is not a number leaves the slider.
     """
     smoothness = adaptive_smooth.snap(smoothness)
-    profile = adaptive_smooth.profile_of_preset(_preset())
+    profile = _profile(_preset())
     tail = _typed(text)
     if profile is not None and tail is not None:
         # the box shows three decimals: leaving it untouched must not move the slider
@@ -138,6 +153,10 @@ def _follow_ui_preset(component, **kwargs):
     dropdown is built after both tabs, so this is the first moment the three can be wired.
     """
     if kwargs.get("elem_id") != "forge_ui_preset" or not _smooth_ui:
+        return
+    # Gradio also builds a copy of the dropdown, outside any Blocks, for each session that
+    # changes one of its properties; events can only be bound during the UI build
+    if Context.root_block is None:
         return
 
     sliders = [_smooth_ui[tab][0] for tab in sorted(_smooth_ui)]
