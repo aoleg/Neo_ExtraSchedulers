@@ -1,8 +1,11 @@
 import gradio as gr
+from gradio.context import Context
 
-from modules import scripts
+from modules import script_callbacks, scripts, shared
 from modules.processing import StableDiffusionProcessing
 
+from lib_neo_es import adaptive_smooth
+from lib_neo_es.adaptive_smooth import AdaptiveSmooth
 from lib_neo_es.extra_samplers.er_sde import ERSDEOptions, sample_er_sde_ode, sample_er_sde_reverse_time
 from lib_neo_es.extra_schedulers import CustomSigmas, Krea2Reference, krea2_reference_scheduler
 from lib_neo_es.power_shift import (
@@ -27,6 +30,7 @@ SIGMA_POINT_SCHEDULERS = {
     for func in (sigma_curve_from_points_scheduler, sigma_curve_pchip_scheduler)
     for name in (func.scheduler_name, func.scheduler_label)
 }
+ADAPTIVE_SMOOTH_SCHEDULERS = {adaptive_smooth.NAME, adaptive_smooth.LABEL}
 
 
 HELP = """\
@@ -57,11 +61,98 @@ Curve of the **Power Shift** scheduler: `(1 - x**power)**power` over
 model's shift still applies. **Radiance Shift** is the fixed curve 2.4 / 0.98.
 """
 
+ADAPTIVE_SMOOTH_HELP = """\
+**Adaptive Smooth** runs the model's own schedule but stops it early, at the *tail*: the last
+noise level the model is asked about. The steps below the tail are the ones that add pores,
+freckles and grain. Smoothness 0 is the look of the official schedule, 0.5 the calibrated
+default, 1 the most smoothing before the picture looks unfinished. The tail is the same setting
+in the model's own sigmas, for the selected UI preset; a typed tail moves the slider to the
+nearest step. Profiles: **Qwen Image 2.1** and **Ideogram 4.6**. Any other model runs as
+**Simple**.
+"""
+
+TAIL_WITHOUT_PROFILE = "Tail (no profile: runs as Simple)"
+
 SIGMA_POINTS_HELP = """\
 Sigmas for **From Points** (linear) and **PCHIP** (monotone spline), interpolated to the
 number of sampling steps; at as many steps as points the list is used as is. The values are
 absolute and ignore the model, so they suit flow models (sigma 1 to 0).
 """
+
+
+def _preset() -> str:
+    return getattr(shared.opts, "forge_preset", None)
+
+
+def _shown(tail: float) -> str:
+    return f"{tail:.3f}"
+
+
+def _typed(text):
+    """The number in the tail box, or None when it is not one. A decimal comma is read as a point."""
+    try:
+        value = float(str(text).strip().replace(",", "."))
+    except ValueError:
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def _tail_state(preset, smoothness) -> dict:
+    """The tail box for a UI preset and a slider position: the value, and which model it is for."""
+    profile = adaptive_smooth.profile_of_preset(preset)
+    if profile is None:
+        return dict(value="", label=TAIL_WITHOUT_PROFILE, interactive=False)
+    return dict(value=_shown(adaptive_smooth.tail_of(profile, smoothness)), label=f"Tail ({profile.label})", interactive=True)
+
+
+def _tail_box(preset, smoothness):
+    return gr.update(**_tail_state(preset, smoothness))
+
+
+def _smoothness_moved(smoothness):
+    return _tail_box(_preset(), smoothness)
+
+
+def _tail_typed(text, smoothness):
+    """
+    The slider moves to the step nearest the typed tail, and the box shows that step's tail. A
+    tail out of range goes to the nearest end; anything that is not a number leaves the slider.
+    """
+    smoothness = adaptive_smooth.snap(smoothness)
+    profile = adaptive_smooth.profile_of_preset(_preset())
+    tail = _typed(text)
+    if profile is not None and tail is not None:
+        # the box shows three decimals: leaving it untouched must not move the slider
+        if _shown(adaptive_smooth.tail_of(profile, smoothness)) != _shown(tail):
+            smoothness = adaptive_smooth.smoothness_of(profile, tail)
+    return smoothness, _tail_box(_preset(), smoothness)
+
+
+# is_img2img -> (smoothness slider, tail box) of that tab
+_smooth_ui = {}
+
+
+def _follow_ui_preset(component, **kwargs):
+    """
+    The tail boxes follow Forge Neo's UI Preset dropdown: on a change, and on page load. The
+    dropdown is built after both tabs, so this is the first moment the three can be wired.
+    """
+    if kwargs.get("elem_id") != "forge_ui_preset" or not _smooth_ui:
+        return
+
+    sliders = [_smooth_ui[tab][0] for tab in sorted(_smooth_ui)]
+    boxes = [_smooth_ui[tab][1] for tab in sorted(_smooth_ui)]
+
+    def refresh(preset, *smoothness):
+        updates = [_tail_box(preset, value) for value in smoothness]
+        return updates[0] if len(updates) == 1 else updates
+
+    wiring = dict(fn=refresh, inputs=[component, *sliders], outputs=boxes, queue=False, show_progress=False)
+    component.change(**wiring)
+    Context.root_block.load(**wiring)
+
+
+script_callbacks.on_after_component(_follow_ui_preset)
 
 
 class ExtraScheduler(scripts.Script):
@@ -74,7 +165,38 @@ class ExtraScheduler(scripts.Script):
         return scripts.AlwaysVisible
 
     def ui(self, *args, **kwargs):
+        is_img2img = bool(args[0]) if args else False
+
         with gr.Accordion(label=self.title(), open=False):
+            with gr.Row():
+                smoothness = gr.Slider(
+                    value=AdaptiveSmooth.DEFAULT,
+                    label="Adaptive Smooth smoothness",
+                    minimum=0.0,
+                    maximum=1.0,
+                    step=adaptive_smooth.STEP,
+                    scale=4,
+                    elem_id=self.elem_id("es_smoothness"),
+                )
+                # a text box: Gradio's number box cannot tell when it loses the focus
+                smooth_tail = gr.Textbox(
+                    lines=1,
+                    max_lines=1,
+                    scale=1,
+                    min_width=160,
+                    elem_id=self.elem_id("es_smooth_tail"),
+                    **_tail_state(_preset(), AdaptiveSmooth.DEFAULT),
+                )
+                # a view of the slider for the selected preset, not a setting of its own
+                smooth_tail.do_not_save_to_config = True
+            gr.Markdown(ADAPTIVE_SMOOTH_HELP)
+
+            smoothness.change(_smoothness_moved, inputs=[smoothness], outputs=[smooth_tail], queue=False, show_progress=False)
+            # Enter or leaving the box, not every keystroke; neither fires when the slider sets the box
+            for event in (smooth_tail.submit, smooth_tail.blur):
+                event(_tail_typed, inputs=[smooth_tail, smoothness], outputs=[smoothness, smooth_tail], queue=False, show_progress=False)
+            _smooth_ui[is_img2img] = (smoothness, smooth_tail)
+
             custom_sigmas = gr.Textbox(
                 value=CustomSigmas.expression,
                 label="custom function / list [n0, n1, n2, ...]",
@@ -123,9 +245,11 @@ class ExtraScheduler(scripts.Script):
             (power_shift_power, "es_power_shift_power"),
             (power_shift_midpoint, "es_power_shift_midpoint"),
             (sigma_points, "es_sigma_points"),
+            (smoothness, "es_smoothness"),
         ]
 
-        return [custom_sigmas, er_sde_max_stage, power_shift_power, power_shift_midpoint, sigma_points]
+        # new controls go last: API callers pass these by position
+        return [custom_sigmas, er_sde_max_stage, power_shift_power, power_shift_midpoint, sigma_points, smoothness]
 
     def process(
         self,
@@ -135,9 +259,13 @@ class ExtraScheduler(scripts.Script):
         power_shift_power: float,
         power_shift_midpoint: float,
         sigma_points: str,
+        smoothness: float = AdaptiveSmooth.DEFAULT,
         **kwargs,
     ):
         schedulers = (p.scheduler, getattr(p, "hr_scheduler", None))
+
+        if any(name in ADAPTIVE_SMOOTH_SCHEDULERS for name in schedulers):
+            AdaptiveSmooth.smoothness = adaptive_smooth.snap(smoothness)
 
         if "custom" in schedulers:
             CustomSigmas.expression = custom_sigmas or CustomSigmas.DEFAULT
@@ -164,20 +292,27 @@ class ExtraScheduler(scripts.Script):
 
     def process_before_every_sampling(self, p: StableDiffusionProcessing, *args, **kwargs):
         """
-        Record the latent size of the pass about to run for the Krea 2 Reference scheduler.
+        Record the latent size of the pass about to run for the Krea 2 Reference scheduler, and
+        what Adaptive Smooth does on the loaded model.
 
         Fires once per sampling pass, with ``x`` the latent that pass starts from: the noise of
         the first pass, the upscaled latent of the hires pass, the encoded image for img2img.
         ``get_sigmas`` runs a few lines later, so the scheduler sees the size of its own pass.
         """
+        is_hr = bool(getattr(p, "is_hr_pass", False))
+        scheduler = (getattr(p, "hr_scheduler", None) if is_hr else p.scheduler) or ""
+
+        if scheduler in ADAPTIVE_SMOOTH_SCHEDULERS:
+            # the model is loaded by now, so the infotext names the tail and profile that run
+            p.extra_generation_params["es_smoothness"] = AdaptiveSmooth.smoothness
+            p.extra_generation_params["es_smooth_tail"] = adaptive_smooth.describe(p.sd_model)
+
         x = kwargs.get("x", None)
         if x is None:
             return
 
         Krea2Reference.tokens = Krea2Reference.tokens_of_latent(x.shape)
 
-        is_hr = bool(getattr(p, "is_hr_pass", False))
-        scheduler = (getattr(p, "hr_scheduler", None) if is_hr else p.scheduler) or ""
         if scheduler in KREA2_SCHEDULERS:
             key = "Krea2 hires mu" if is_hr else "Krea2 mu"
             p.extra_generation_params[key] = round(Krea2Reference.mu(), 4)

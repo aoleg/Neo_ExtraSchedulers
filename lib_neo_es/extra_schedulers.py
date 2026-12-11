@@ -3,6 +3,7 @@ import math
 import numpy
 import torch
 
+from lib_neo_es.adaptive_smooth import adaptive_smooth_scheduler
 from lib_neo_es.power_shift import (
     power_shift_scheduler,
     radiance_shift_scheduler,
@@ -245,4 +246,5 @@ __scheduler_funcs__ = [
     radiance_shift_scheduler,
     sigma_curve_from_points_scheduler,
     sigma_curve_pchip_scheduler,
+    adaptive_smooth_scheduler,
 ]

@@ -6,7 +6,7 @@
 >not for old Forge. For some related stuff in old Forge, see my old [OverrideScheduler extension](https://github.com/DenOfEquity/SchedRide).
 
 ### What do? ###
-Adds twelve new schedulers to the dropdown list:
+Adds thirteen new schedulers to the dropdown list:
 * cosine: follows a, you guessed it, cosine curve. Initial drop is relatively slow.
 * cosine-exponential blend: starts cosine, ends up exponential (long tail).
 * phi: (based on original by [Extraltodeus](https://github.com/Extraltodeus/sigmas_tools_and_the_golden_scheduler))
@@ -16,6 +16,7 @@ Adds twelve new schedulers to the dropdown list:
 * Krea 2 Reference: the official Krea 2 sampler's schedule, with its shift derived from the image size. See below.
 * Power Shift and Radiance Shift: a power curve over the model's own timesteps, adjustable in the accordion (Radiance Shift is a fixed preset). See below.
 * From Points and PCHIP: a list of absolute sigmas interpolated to the step count, linearly or with a monotone spline. For flow models. See below.
+* Adaptive Smooth: the loaded model's own schedule, stopped early for less skin texture and grain, with a smoothness slider in the accordion. For Qwen Image 2.1 and Ideogram 4.6. See below.
 * custom: either a list of sigmas [1.0, 0.6, 0.25, 0.1, 0.0] or an expression that will be evaluated for each sampling step. A list will be log-linear interpolated to the number of sampling steps. A list starting with 1.0 and ending with 0.0 will be scaled between sigma_max and sigma_min. Otherwise list will be interpreted as is.
   * *m*: minimum sigma (adjustable in **Settings**, usually ~0.03)
   * *M*: maximum sigma (adjustable in **Settings**, usually ~14.6)
@@ -150,6 +151,28 @@ Ported from [ComfyUI_PowerShiftScheduler](https://github.com/silveroxides/ComfyU
 * At high step counts neighbouring steps can land on the same timestep. Like Beta, both then return fewer steps than asked for.
 * **From Points** interpolates the list in the accordion linearly over its index to the step count. **PCHIP** uses a monotone cubic spline, which does not overshoot. At as many steps as there are points the list is used as is. The default is an 8-step turbo curve, `1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875`, then 0. A list with fewer than two values falls back to it. The list used goes to the infotext.
 * From Points and PCHIP are absolute: the model and *Schedule min/max sigma* are ignored, so they are for flow models, where sigma runs from 1 to 0. Unlike **custom**, the list is not log-interpolated and not rescaled.
+
+### Adaptive Smooth ###
+
+Some flow models add more fine detail in their last steps than a smooth picture should have: pores, freckles, a film-grain-like speckle on skin. A sampler's last step returns the model's estimate of the picture at the last noise level it was asked about, the *tail*, so the tail decides how much of that detail there is. **Adaptive Smooth** runs the model's own schedule, but spreads the steps from sigma 1 down to a fixed tail instead of down to the schedule's own end, then goes to 0.
+
+* It recognises the loaded model and uses that model's curve and tails. A model without a profile runs as **Simple**.
+* **Adaptive Smooth smoothness** in the **Extra Schedulers** accordion goes from 0 to 1 in steps of 0.01: 0 is the look of the model's official schedule, 0.5 (the default) the calibrated setting, 1 the most smoothing before the picture starts to look unfinished.
+* The **Tail** box next to it shows the same setting as the tail, in the model's own sigmas, for the selected UI preset. A tail typed there (Enter, or leaving the box) moves the slider to the nearest step; a tail out of range goes to the nearest end. On a UI preset without a profile the box is greyed out.
+* The tail does not move with the step count, so more steps do not add more grain, as they do with Simple on Qwen Image 2.1.
+* The infotext gets `es_smoothness`, and `es_smooth_tail` with what ran: the tail and the profile, or `Simple (no profile)`.
+
+| Model | Curve | Tail at smoothness 0 / 0.5 / 1 | Recognised by |
+| --- | --- | --- | --- |
+| Qwen Image 2.1 | Simple on the engine's size-dependent shift | 0.075 / 0.21 / 0.30 | Forge Neo's Qwen Image 2.1 engine |
+| Ideogram 4.6 dev | its own logit-normal schedule, **Ideogram 4.6** | 0.40 / 0.57 / 0.65 | the [forge-neo-ideogram](https://github.com/aoleg/forge-neo-ideogram) extension, 0.2.1 or later |
+
+* The tails were measured on a few portrait prompts and seeds at 1280x1728 and 1024x1024. At 0.5 the fine skin texture is about a fifth lower than with the official schedule at its usual step count (32 for Qwen Image 2.1, 12 for Ideogram 4.6 dev). The composition stays that of the official schedule at the same step count on Qwen Image 2.1, and drifts a little on Ideogram 4.6 dev.
+* Qwen Image 2.1: hair and fabric look unfinished from a tail of about 0.32 up, which is where the slider ends. Smoothness 0 at 32 steps is, to within rounding, Simple itself.
+* Ideogram 4.6 dev: a tail anywhere below 0.40 looks like its official schedule, so smoothness 0 starts there. A faint regular weave appears from about 0.65.
+* The tail is a fixed sigma, not a share of the schedule: with *Always discard next-to-last sigma* on, Forge removes the tail itself and the setting is lost. Keep it off.
+* The Qwen Image 2.1 profile was measured on the base model. The Turbo model is the same engine and gets the same profile, untested.
+* With Ideogram 4 (not 4.6), or with a forge-neo-ideogram older than 0.2.1, the schedule runs as Simple.
 
 ### The ER SDE pair ###
 
