@@ -33,10 +33,15 @@ ANCHOR_SMOOTHNESS = (0.0, 0.5, 1.0)
 
 
 class AdaptiveSmooth:
-    """Holds the smoothness entered in the extension's accordion."""
+    """
+    Holds the smoothness entered in the extension's accordion, and the latent size (height,
+    width) of the sampling pass about to run, which the extension's script records right before
+    each pass (first pass, hires pass, img2img). None until it has fired once.
+    """
 
     DEFAULT = 0.5
     smoothness = DEFAULT
+    latent_size = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,8 @@ class Profile:
     matches: Callable
     # (n, tail, inner_model, sd_model) -> n descending sigmas (float64), the last one the tail
     sigmas: Callable
+    # (sd_model) -> the shift the profile uses in place of Forge's Shift slider, or None
+    own_shift: Callable = None
 
 
 def snap(smoothness) -> float:
@@ -114,9 +121,56 @@ def _is_qwen21(sd_model) -> bool:
     return type(sd_model).__name__ == "QwenImage21"
 
 
+# Qwen Image 2.1's scheduler_config.json: use_dynamic_shifting with base_shift 0.5 at 256 image
+# tokens and max_shift 0.9 at 8192, straight through (no clamp), as diffusers computes it
+QWEN21_SHIFTS = (0.5, 0.9)
+QWEN21_TOKENS = (256, 8192)
+
+
+def qwen21_mu(pixels: float) -> float:
+    """The official shift (mu) of Qwen Image 2.1 for an image of this many pixels (16x16 per token)."""
+    tokens = pixels / 256.0
+    (y1, y2), (x1, x2) = QWEN21_SHIFTS, QWEN21_TOKENS
+    return y1 + (y2 - y1) * (tokens - x1) / (x2 - x1)
+
+
+def flux_sigmas(n: int, tail: float, mu: float) -> numpy.ndarray:
+    """
+    The exponential time shift ``sigma = e^mu / (e^mu + 1/t - 1)`` with ``t`` even from 1 to the
+    ``t`` of the tail: Simple's spacing on that curve, stopped at the tail.
+    """
+    if n <= 1:
+        return numpy.array([1.0])
+    alpha = math.exp(mu)
+    t_tail = 1.0 / (1.0 + alpha * (1.0 / tail - 1.0))
+    t = numpy.linspace(1.0, t_tail, n)
+    return alpha / (alpha + (1.0 / t - 1.0))
+
+
+def _pixels(sd_model):
+    """Pixels of the pass about to run, from the latent size the script recorded; None if unknown."""
+    if AdaptiveSmooth.latent_size is None:
+        return None
+    ratio = getattr(getattr(getattr(sd_model, "forge_objects", None), "vae", None), "downscale_ratio", 16)
+    if not isinstance(ratio, (int, float)):
+        ratio = 16
+    h, w = AdaptiveSmooth.latent_size
+    return float(h * ratio) * float(w * ratio)
+
+
+def _qwen21_mu_of(sd_model):
+    pixels = _pixels(sd_model)
+    return None if pixels is None else qwen21_mu(pixels)
+
+
 def _qwen21_sigmas(n, tail, inner_model, sd_model):
-    # the official schedule is Simple on the engine's size-dependent shift, which the table holds
-    return table_sigmas(n, tail, inner_model.sigmas)
+    # The official schedule is Simple on the size-dependent shift. The tails were measured on it,
+    # so the shift is worked out here from the size rather than taken from Forge's Shift slider,
+    # which since Forge Neo f8d9f94f (2026-12-11) holds whatever the preset says (3.0 there).
+    mu = _qwen21_mu_of(sd_model)
+    if mu is None:
+        return table_sigmas(n, tail, inner_model.sigmas)
+    return flux_sigmas(n, tail, mu)
 
 
 def _is_ideogram46(sd_model) -> bool:
@@ -136,7 +190,7 @@ def _ideogram46_sigmas(n, tail, inner_model, sd_model):
 
 PROFILES = (
     # Simple at 32 steps ends at 0.075. Hair and fabric are unfinished from 0.32 up.
-    Profile("qwen21", "Qwen Image 2.1", ("qwen21",), (0.075, 0.21, 0.30), _is_qwen21, _qwen21_sigmas),
+    Profile("qwen21", "Qwen Image 2.1", ("qwen21",), (0.075, 0.21, 0.30), _is_qwen21, _qwen21_sigmas, _qwen21_mu_of),
     # Its own 12 steps end at 0.21, but nothing changes up to 0.40. A weave shows from 0.65 up.
     Profile("ideogram46", "Ideogram 4.6", ("ideogram4",), (0.40, 0.57, 0.65), _is_ideogram46, _ideogram46_sigmas),
 )
@@ -160,7 +214,10 @@ def describe(sd_model, smoothness=None) -> str:
     if profile is None:
         return "Simple (no profile)"
     smoothness = AdaptiveSmooth.smoothness if smoothness is None else smoothness
-    return f"{tail_of(profile, smoothness):.3f} ({profile.label})"
+    shift = profile.own_shift(sd_model) if profile.own_shift is not None else None
+    if shift is None:
+        return f"{tail_of(profile, smoothness):.3f} ({profile.label})"
+    return f"{tail_of(profile, smoothness):.3f} ({profile.label} at shift {shift:.2f})"
 
 
 def _simple(n, sigma_min, sigma_max, inner_model, device):

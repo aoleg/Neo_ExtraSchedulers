@@ -164,13 +164,14 @@ Some flow models add more fine detail in their last steps than a smooth picture 
 
 | Model | Curve | Tail at smoothness 0 / 0.5 / 1 | Recognised by |
 | --- | --- | --- | --- |
-| Qwen Image 2.1 | Simple on the engine's size-dependent shift | 0.075 / 0.21 / 0.30 | Forge Neo's Qwen Image 2.1 engine |
+| Qwen Image 2.1 | Simple on the official size-dependent shift, which the schedule works out itself | 0.075 / 0.21 / 0.30 | Forge Neo's Qwen Image 2.1 engine |
 | Ideogram 4.6 dev | its own logit-normal schedule, **Ideogram 4.6** | 0.40 / 0.57 / 0.65 | the [forge-neo-ideogram](https://github.com/aoleg/forge-neo-ideogram) extension, 0.2.1 or later |
 
 * The tails were measured on a few portrait prompts and seeds at 1280x1728 and 1024x1024. At 0.5 the fine skin texture is about a fifth lower than with the official schedule at its usual step count (32 for Qwen Image 2.1, 12 for Ideogram 4.6 dev). The composition stays that of the official schedule at the same step count on Qwen Image 2.1, and drifts a little on Ideogram 4.6 dev.
 * Qwen Image 2.1: hair and fabric look unfinished from a tail of about 0.32 up, which is where the slider ends. Smoothness 0 at 32 steps is, to within rounding, Simple itself.
 * Ideogram 4.6 dev: a tail anywhere below 0.40 looks like its official schedule, so smoothness 0 starts there. A faint regular weave appears from about 0.65.
 * The tail is a fixed sigma, not a share of the schedule: with *Always discard next-to-last sigma* on, Forge removes the tail itself and the setting is lost. Keep it off.
+* Qwen Image 2.1: the schedule takes its shift from the image size, as Qwen Image 2.1's own scheduler does (0.69 at 1024x1024, 0.95 at 1536x1536), and ignores the **Shift** slider. Since Forge Neo's presets rewrite the slider is used as given, and its Qwen-Image-2.1 preset sets 3.0, which leaves a dot grid in grass and fabric with any schedule. The shift used is in `es_smooth_tail`; Forge's own **Shift** entry in the infotext still shows the slider.
 * The Qwen Image 2.1 profile was measured on the base model. The Turbo model is the same engine and gets the same profile, untested.
 * With Ideogram 4 (not 4.6), or with a forge-neo-ideogram older than 0.2.1, the schedule runs as Simple.
 

@@ -311,8 +311,9 @@ class ExtraScheduler(scripts.Script):
 
     def process_before_every_sampling(self, p: StableDiffusionProcessing, *args, **kwargs):
         """
-        Record the latent size of the pass about to run for the Krea 2 Reference scheduler, and
-        what Adaptive Smooth does on the loaded model.
+        Record the latent size of the pass about to run for the Krea 2 Reference scheduler and
+        Adaptive Smooth (whose Qwen Image 2.1 profile works out its shift from it), and what
+        Adaptive Smooth does on the loaded model.
 
         Fires once per sampling pass, with ``x`` the latent that pass starts from: the noise of
         the first pass, the upscaled latent of the hires pass, the encoded image for img2img.
@@ -321,16 +322,15 @@ class ExtraScheduler(scripts.Script):
         is_hr = bool(getattr(p, "is_hr_pass", False))
         scheduler = (getattr(p, "hr_scheduler", None) if is_hr else p.scheduler) or ""
 
+        x = kwargs.get("x", None)
+        if x is not None:
+            Krea2Reference.tokens = Krea2Reference.tokens_of_latent(x.shape)
+            AdaptiveSmooth.latent_size = (int(x.shape[-2]), int(x.shape[-1]))
+
         if scheduler in ADAPTIVE_SMOOTH_SCHEDULERS:
             # the model is loaded by now, so the infotext names the tail and profile that run
             p.extra_generation_params["es_smoothness"] = AdaptiveSmooth.smoothness
             p.extra_generation_params["es_smooth_tail"] = adaptive_smooth.describe(p.sd_model)
-
-        x = kwargs.get("x", None)
-        if x is None:
-            return
-
-        Krea2Reference.tokens = Krea2Reference.tokens_of_latent(x.shape)
 
         if scheduler in KREA2_SCHEDULERS:
             key = "Krea2 hires mu" if is_hr else "Krea2 mu"
